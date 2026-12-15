@@ -1,0 +1,6 @@
+{
+  "name": "Velocity Client",
+  "description": "All-in-one Minecraft Bedrock utility launcher, Java-to-Bedrock .mcpack mod converter, built-in server host, and Flagship ClickGUI with 3D proximity voice chat.",
+  "requestFramePermissions": ["RECORD_AUDIO"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
