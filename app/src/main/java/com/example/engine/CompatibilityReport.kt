@@ -29,6 +29,10 @@ data class CompatibilityReport(
     val soundsConverted: Int,
     val javaClassCount: Int,
     val mixinCount: Int,
+    val vehiclesGenerated: Int = 0,
+    val interactiveBlocksGenerated: Int = 0,
+    val scriptsGenerated: Int = 0,
+    val animationsGenerated: Int = 0,
     val findings: List<CompatibilityFinding>,
     val summaryNote: String
 ) {
@@ -46,6 +50,10 @@ data class CompatibilityReport(
             put("soundsConverted", soundsConverted)
             put("javaClassCount", javaClassCount)
             put("mixinCount", mixinCount)
+            put("vehiclesGenerated", vehiclesGenerated)
+            put("interactiveBlocksGenerated", interactiveBlocksGenerated)
+            put("scriptsGenerated", scriptsGenerated)
+            put("animationsGenerated", animationsGenerated)
             put("summaryNote", summaryNote)
             val arr = JSONArray()
             findings.forEach { f ->
@@ -93,6 +101,10 @@ data class CompatibilityReport(
                 soundsConverted = obj.optInt("soundsConverted", 0),
                 javaClassCount = obj.optInt("javaClassCount", 0),
                 mixinCount = obj.optInt("mixinCount", 0),
+                vehiclesGenerated = obj.optInt("vehiclesGenerated", 0),
+                interactiveBlocksGenerated = obj.optInt("interactiveBlocksGenerated", 0),
+                scriptsGenerated = obj.optInt("scriptsGenerated", 0),
+                animationsGenerated = obj.optInt("animationsGenerated", 0),
                 findings = list,
                 summaryNote = obj.optString("summaryNote", "")
             )

@@ -400,6 +400,26 @@ fun ModLibraryScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
+                    if (report.vehiclesGenerated > 0 || report.interactiveBlocksGenerated > 0 || report.scriptsGenerated > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (report.vehiclesGenerated > 0) {
+                                MiniStatPill("${report.vehiclesGenerated} Driveable")
+                            }
+                            if (report.interactiveBlocksGenerated > 0) {
+                                MiniStatPill("${report.interactiveBlocksGenerated} Blocks")
+                            }
+                            if (report.animationsGenerated > 0) {
+                                MiniStatPill("${report.animationsGenerated} Anims")
+                            }
+                            if (report.scriptsGenerated > 0) {
+                                MiniStatPill("Script API")
+                            }
+                        }
+                    }
+
                     LazyColumn(
                         modifier = Modifier.height(260.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)

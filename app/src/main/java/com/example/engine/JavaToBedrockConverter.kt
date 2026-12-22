@@ -83,7 +83,8 @@ class JavaToBedrockConverter(private val context: Context) {
 
             onStatus("Extracting mod metadata...")
             val meta = parseModMetadata(entries, overrideName ?: inputFile.nameWithoutExtension)
-            val safeSlug = meta.modId.lowercase().replace(Regex("[^a-z0-9_]+"), "_").ifBlank { "velocity_mod" }
+            val safeModId = BedrockInteractiveGenerator.sanitizeId(meta.modId)
+            val safeSlug = safeModId
             val stamp = System.currentTimeMillis()
 
             // Collect converted RP and BP files
@@ -92,7 +93,12 @@ class JavaToBedrockConverter(private val context: Context) {
 
             val itemTextureMap = JSONObject()
             val blockTextureMap = JSONObject()
+            val itemTexturePaths = linkedMapOf<String, String>()
+            val blockTexturePaths = linkedMapOf<String, String>()
+            val entityTexturePaths = linkedMapOf<String, String>()
+            val availableGeos = linkedMapOf<String, String>()
             val soundDefs = JSONObject()
+            val soundIds = mutableListOf<String>()
             val langEntries = linkedMapOf<String, String>()
             val generatedItems = mutableListOf<String>()
 
@@ -120,6 +126,9 @@ class JavaToBedrockConverter(private val context: Context) {
                         if (textCheck.contains("io/netty") || textCheck.contains("FriendlyByteBuf")) {
                             detectedFeatures.add("Custom Netty Packets")
                         }
+                        if (textCheck.contains("mcef") || textCheck.contains("jcef") || textCheck.contains("org/cef")) {
+                            detectedFeatures.add("Embedded Chromium (CEF)")
+                        }
                     }
 
                     path.contains("mixins.json", ignoreCase = true) -> {
@@ -127,51 +136,70 @@ class JavaToBedrockConverter(private val context: Context) {
                         detectedFeatures.add("Mixin Config (${path.substringAfterLast('/')})")
                     }
 
+                    // Native GeckoLib / Blockbench Bedrock geometry files bundled inside Java mods
+                    path.matches(Regex("^assets/[^/]+/(geo|models)/.+.geo\\.json$", RegexOption.IGNORE_CASE)) -> {
+                        val raw = bytes.decodeToString()
+                        val modelName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').removeSuffix(".geo.json")
+                        )
+                        val geoId = extractGeoIdentifier(raw) ?: "geometry.$safeModId.$modelName"
+                        val normalized = normalizeBedrockGeoJson(raw, geoId)
+                        rpFiles["models/entity/${safeModId}_$modelName.geo.json"] = normalized.toByteArray()
+                        availableGeos[modelName] = geoId
+                        modelsCount++
+                    }
+
                     // Textures
                     path.matches(Regex("^assets/[^/]+/textures/.+\\.png$", RegexOption.IGNORE_CASE)) -> {
                         val rel = path.substringAfter("textures/")
-                        val baseName = rel.substringAfterLast('/').substringBeforeLast('.')
+                        val rawBaseName = rel.substringAfterLast('/').substringBeforeLast('.')
+                        val baseName = BedrockInteractiveGenerator.sanitizeId(rawBaseName)
                         val targetPath = when {
-                            rel.startsWith("item/") -> {
+                            rel.startsWith("item/") || rel.startsWith("items/") -> {
                                 val out = "textures/items/$baseName.png"
+                                val noExt = "textures/items/$baseName"
                                 itemTextureMap.put(
-                                    "${meta.modId}:$baseName",
-                                    JSONObject().put("textures", "textures/items/$baseName")
+                                    "$safeModId:$baseName",
+                                    JSONObject().put("textures", noExt)
                                 )
-                                out
-                            }
-                            rel.startsWith("items/") -> {
-                                val out = "textures/items/$baseName.png"
-                                itemTextureMap.put(
-                                    "${meta.modId}:$baseName",
-                                    JSONObject().put("textures", "textures/items/$baseName")
-                                )
+                                itemTexturePaths[baseName] = noExt
                                 out
                             }
                             rel.startsWith("block/") || rel.startsWith("blocks/") -> {
                                 val out = "textures/blocks/$baseName.png"
+                                val noExt = "textures/blocks/$baseName"
                                 blockTextureMap.put(
-                                    "${meta.modId}:$baseName",
-                                    JSONObject().put("textures", "textures/blocks/$baseName")
+                                    "$safeModId:$baseName",
+                                    JSONObject().put("textures", noExt)
                                 )
+                                blockTexturePaths[baseName] = noExt
                                 out
                             }
-                            else -> "textures/${meta.modId}/$rel"
+                            rel.startsWith("entity/") || rel.startsWith("entities/") || rel.startsWith("vehicle") || rel.startsWith("models/") -> {
+                                val out = "textures/entity/${safeModId}_$baseName.png"
+                                entityTexturePaths[baseName] = "textures/entity/${safeModId}_$baseName"
+                                out
+                            }
+                            else -> "textures/$safeModId/$rel"
                         }
                         rpFiles[targetPath] = bytes
                         texturesCount++
                     }
 
-                    // 3D JSON Models (Block / Item)
-                    path.matches(Regex("^assets/[^/]+/models/(block|item)/.+\\.json$", RegexOption.IGNORE_CASE)) -> {
-                        val modelName = path.substringAfterLast('/').substringBeforeLast('.')
+                    // 3D JSON Models (Block / Item / Entity)
+                    path.matches(Regex("^assets/[^/]+/models/(block|item|entity)/.+\\.json$", RegexOption.IGNORE_CASE)) &&
+                        !path.endsWith(".geo.json", ignoreCase = true) -> {
+                        val rawName = path.substringAfterLast('/').substringBeforeLast('.')
+                        val modelName = BedrockInteractiveGenerator.sanitizeId(rawName)
+                        val geoId = "geometry.$safeModId.$modelName"
                         val geoJson = convertJavaModelToBedrockGeo(
-                            modId = meta.modId,
+                            modId = safeModId,
                             modelName = modelName,
                             rawJson = bytes.decodeToString()
                         )
                         if (geoJson != null) {
-                            rpFiles["models/entity/${meta.modId}_$modelName.geo.json"] = geoJson.toByteArray()
+                            rpFiles["models/entity/${safeModId}_$modelName.geo.json"] = geoJson.toByteArray()
+                            availableGeos.putIfAbsent(modelName, geoId)
                             modelsCount++
                         }
                     }
@@ -188,6 +216,7 @@ class JavaToBedrockConverter(private val context: Context) {
                                     val mappedKey = when {
                                         k.startsWith("item.") -> "item.${k.removePrefix("item.").replace('.', ':')}.name"
                                         k.startsWith("block.") -> "tile.${k.removePrefix("block.").replace('.', ':')}.name"
+                                        k.startsWith("entity.") -> "entity.${k.removePrefix("entity.").replace('.', ':')}.name"
                                         else -> k
                                     }
                                     langEntries[mappedKey] = v
@@ -198,71 +227,97 @@ class JavaToBedrockConverter(private val context: Context) {
 
                     // Sounds (.ogg)
                     path.matches(Regex("^assets/[^/]+/sounds/.+\\.ogg$", RegexOption.IGNORE_CASE)) -> {
-                        val soundName = path.substringAfterLast('/').substringBeforeLast('.')
-                        val outPath = "sounds/${meta.modId}/$soundName.ogg"
+                        val soundName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
+                        val outPath = "sounds/$safeModId/$soundName.ogg"
+                        val soundKey = "$safeModId.$soundName"
                         rpFiles[outPath] = bytes
                         soundDefs.put(
-                            "${meta.modId}.$soundName",
+                            soundKey,
                             JSONObject().put(
                                 "sounds",
                                 JSONArray().put(outPath.substringBeforeLast('.'))
                             )
                         )
+                        soundIds.add(soundKey)
                         soundsCount++
                     }
 
                     // Recipes
                     path.matches(Regex("^data/[^/]+/recipes?/.+\\.json$", RegexOption.IGNORE_CASE)) -> {
-                        val recipeName = path.substringAfterLast('/').substringBeforeLast('.')
+                        val recipeName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
                         val convertedRecipe = convertJavaRecipeToBedrock(
-                            modId = meta.modId,
+                            modId = safeModId,
                             recipeId = recipeName,
                             rawJson = bytes.decodeToString()
                         )
                         if (convertedRecipe != null) {
-                            bpFiles["recipes/${meta.modId}_$recipeName.json"] = convertedRecipe.toByteArray()
+                            bpFiles["recipes/${safeModId}_$recipeName.json"] = convertedRecipe.toByteArray()
                             recipesCount++
                         }
                     }
                 }
             }
 
-            // Generate Bedrock item definitions for discovered item textures
+            // Generate interactive Bedrock entities, driveable vehicles, display blocks, animations, and Script API
+            onStatus("Building interactive entities & Script API...")
+            val interactive = BedrockInteractiveGenerator.generate(
+                modId = safeModId,
+                modName = meta.name,
+                availableGeos = availableGeos,
+                itemTextures = itemTexturePaths,
+                blockTextures = blockTexturePaths,
+                entityTextures = entityTexturePaths,
+                soundIds = soundIds,
+                entryPaths = entries.keys,
+                existingLang = langEntries
+            )
+            bpFiles.putAll(interactive.bpFiles)
+            rpFiles.putAll(interactive.rpFiles)
+            langEntries.putAll(interactive.langEntries)
+
+            // Generate Bedrock item definitions for discovered item textures (avoid overwriting generated spawn keys)
             itemTextureMap.keys().forEach { fullId ->
                 val shortId = fullId.substringAfter(':')
-                val itemJson = JSONObject().apply {
-                    put("format_version", "1.20.50")
-                    put(
-                        "minecraft:item",
-                        JSONObject().apply {
-                            put(
-                                "description",
-                                JSONObject().apply {
-                                    put("identifier", fullId)
-                                    put(
-                                        "menu_category",
-                                        JSONObject().put("category", "items")
-                                    )
-                                }
-                            )
-                            put(
-                                "components",
-                                JSONObject().apply {
-                                    put("minecraft:icon", fullId)
-                                    put("minecraft:max_stack_size", 64)
-                                }
-                            )
-                        }
-                    )
+                val itemPath = "items/$shortId.json"
+                if (!bpFiles.containsKey(itemPath)) {
+                    val itemJson = JSONObject().apply {
+                        put("format_version", "1.21.0")
+                        put(
+                            "minecraft:item",
+                            JSONObject().apply {
+                                put(
+                                    "description",
+                                    JSONObject().apply {
+                                        put("identifier", fullId)
+                                        put(
+                                            "menu_category",
+                                            JSONObject().put("category", "items")
+                                        )
+                                    }
+                                )
+                                put(
+                                    "components",
+                                    JSONObject().apply {
+                                        put("minecraft:icon", fullId)
+                                        put("minecraft:max_stack_size", 64)
+                                    }
+                                )
+                            }
+                        )
+                    }
+                    bpFiles[itemPath] = itemJson.toString(2).toByteArray()
                 }
-                bpFiles["items/$shortId.json"] = itemJson.toString(2).toByteArray()
                 generatedItems.add(fullId)
             }
 
             // Build RP texture atlases and lang
             if (itemTextureMap.length() > 0) {
                 val root = JSONObject().apply {
-                    put("resource_pack_name", meta.modId)
+                    put("resource_pack_name", safeModId)
                     put("texture_name", "atlas.items")
                     put("texture_data", itemTextureMap)
                 }
@@ -270,7 +325,7 @@ class JavaToBedrockConverter(private val context: Context) {
             }
             if (blockTextureMap.length() > 0) {
                 val root = JSONObject().apply {
-                    put("resource_pack_name", meta.modId)
+                    put("resource_pack_name", safeModId)
                     put("texture_name", "atlas.terrain")
                     put("padding", 8)
                     put("num_mip_levels", 4)
@@ -309,19 +364,21 @@ class JavaToBedrockConverter(private val context: Context) {
             if (emitRp) {
                 rpFiles["manifest.json"] = buildManifestJson(
                     name = "${meta.name} (RP)",
-                    description = "${meta.description} • Converted by Velocity Client",
+                    description = "${meta.description} • Interactive Velocity RP",
                     uuid = rpUuid,
                     moduleType = "resources",
-                    dependencyUuid = if (hasBp) bpUuid else null
+                    dependencyUuid = if (hasBp) bpUuid else null,
+                    includeScriptModule = false
                 ).toByteArray()
             }
             if (hasBp) {
                 bpFiles["manifest.json"] = buildManifestJson(
                     name = "${meta.name} (BP)",
-                    description = "${meta.description} • Bedrock Behavior Bridge",
+                    description = "${meta.description} • Interactive Velocity BP",
                     uuid = bpUuid,
                     moduleType = "data",
-                    dependencyUuid = if (emitRp) rpUuid else null
+                    dependencyUuid = if (emitRp) rpUuid else null,
+                    includeScriptModule = interactive.hasScriptApi
                 ).toByteArray()
             }
 
@@ -347,7 +404,7 @@ class JavaToBedrockConverter(private val context: Context) {
             } else null
 
             val report = buildCompatibilityReport(
-                meta = meta,
+                meta = meta.copy(modId = safeModId),
                 texturesCount = texturesCount,
                 modelsCount = modelsCount,
                 recipesCount = recipesCount,
@@ -356,7 +413,8 @@ class JavaToBedrockConverter(private val context: Context) {
                 javaClasses = javaClasses,
                 mixinRefs = mixinRefs,
                 generatedItemsCount = generatedItems.size,
-                detectedFeatures = detectedFeatures
+                detectedFeatures = detectedFeatures,
+                interactive = interactive
             )
 
             val packTypeLabel = when {
@@ -550,9 +608,33 @@ class JavaToBedrockConverter(private val context: Context) {
         )
     }
 
+    private fun extractGeoIdentifier(rawJson: String): String? = runCatching {
+        val root = JSONObject(rawJson)
+        val geoArr = root.optJSONArray("minecraft:geometry") ?: return@runCatching null
+        if (geoArr.length() == 0) return@runCatching null
+        geoArr.getJSONObject(0).optJSONObject("description")?.optString("identifier")?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun normalizeBedrockGeoJson(rawJson: String, fallbackIdentifier: String): String = runCatching {
+        val root = JSONObject(rawJson)
+        val geoArr = root.optJSONArray("minecraft:geometry") ?: return@runCatching rawJson
+        if (geoArr.length() > 0) {
+            val desc = geoArr.getJSONObject(0).optJSONObject("description") ?: JSONObject().also {
+                geoArr.getJSONObject(0).put("description", it)
+            }
+            if (desc.optString("identifier").isBlank()) {
+                desc.put("identifier", fallbackIdentifier)
+            }
+        }
+        root.toString(2)
+    }.getOrDefault(rawJson)
+
     private fun convertJavaModelToBedrockGeo(modId: String, modelName: String, rawJson: String): String? {
         return runCatching {
             val src = JSONObject(rawJson)
+            val texSizeArr = src.optJSONArray("texture_size")
+            val texW = texSizeArr?.optInt(0, 16) ?: 16
+            val texH = texSizeArr?.optInt(1, 16) ?: 16
             val elements = src.optJSONArray("elements")
             val cubes = JSONArray()
 
@@ -568,13 +650,72 @@ class JavaToBedrockConverter(private val context: Context) {
                     val ty = to.optDouble(1, 16.0)
                     val tz = to.optDouble(2, 16.0)
 
-                    cubes.put(
-                        JSONObject().apply {
-                            put("origin", JSONArray().put(fx - 8.0).put(fy).put(fz - 8.0))
-                            put("size", JSONArray().put((tx - fx).coerceAtLeast(0.1)).put((ty - fy).coerceAtLeast(0.1)).put((tz - fz).coerceAtLeast(0.1)))
-                            put("uv", JSONArray().put(0).put(0))
+                    val cubeObj = JSONObject().apply {
+                        // Java model space is [0..16], Bedrock centers X/Z around 0
+                        put("origin", JSONArray().put(fx - 8.0).put(fy).put(fz - 8.0))
+                        put(
+                            "size",
+                            JSONArray()
+                                .put((tx - fx).coerceAtLeast(0.1))
+                                .put((ty - fy).coerceAtLeast(0.1))
+                                .put((tz - fz).coerceAtLeast(0.1))
+                        )
+                    }
+
+                    // Preserve element rotation (critical for car windshields, wings, wheels)
+                    el.optJSONObject("rotation")?.let { rot ->
+                        val angle = rot.optDouble("angle", 0.0)
+                        val axis = rot.optString("axis", "y")
+                        val origin = rot.optJSONArray("origin")
+                        if (angle != 0.0) {
+                            val rx = if (axis == "x") angle else 0.0
+                            val ry = if (axis == "y") angle else 0.0
+                            val rz = if (axis == "z") angle else 0.0
+                            cubeObj.put("rotation", JSONArray().put(rx).put(ry).put(rz))
+                            if (origin != null && origin.length() >= 3) {
+                                cubeObj.put(
+                                    "pivot",
+                                    JSONArray()
+                                        .put(origin.optDouble(0, 8.0) - 8.0)
+                                        .put(origin.optDouble(1, 0.0))
+                                        .put(origin.optDouble(2, 8.0) - 8.0)
+                                )
+                            }
                         }
-                    )
+                    }
+
+                    // Preserve per-face UV rectangles when provided
+                    val faces = el.optJSONObject("faces")
+                    if (faces != null && faces.length() > 0) {
+                        val uvObj = JSONObject()
+                        val faceKeys = faces.keys()
+                        while (faceKeys.hasNext()) {
+                            val faceName = faceKeys.next()
+                            val faceData = faces.optJSONObject(faceName) ?: continue
+                            val uvArr = faceData.optJSONArray("uv") ?: continue
+                            if (uvArr.length() >= 4) {
+                                val u0 = uvArr.optDouble(0, 0.0)
+                                val v0 = uvArr.optDouble(1, 0.0)
+                                val u1 = uvArr.optDouble(2, texW.toDouble())
+                                val v1 = uvArr.optDouble(3, texH.toDouble())
+                                uvObj.put(
+                                    faceName,
+                                    JSONObject()
+                                        .put("uv", JSONArray().put(u0).put(v0))
+                                        .put("uv_size", JSONArray().put((u1 - u0).coerceAtLeast(0.1)).put((v1 - v0).coerceAtLeast(0.1)))
+                                )
+                            }
+                        }
+                        if (uvObj.length() > 0) {
+                            cubeObj.put("uv", uvObj)
+                        } else {
+                            cubeObj.put("uv", JSONArray().put(0).put(0))
+                        }
+                    } else {
+                        cubeObj.put("uv", JSONArray().put(0).put(0))
+                    }
+
+                    cubes.put(cubeObj)
                 }
             } else {
                 // Standard cube stub for parented Java block/item models
@@ -597,8 +738,8 @@ class JavaToBedrockConverter(private val context: Context) {
                                 "description",
                                 JSONObject().apply {
                                     put("identifier", "geometry.$modId.$modelName")
-                                    put("texture_width", 16)
-                                    put("texture_height", 16)
+                                    put("texture_width", texW)
+                                    put("texture_height", texH)
                                 }
                             )
                             put(
@@ -716,8 +857,55 @@ class JavaToBedrockConverter(private val context: Context) {
         description: String,
         uuid: String,
         moduleType: String,
-        dependencyUuid: String?
+        dependencyUuid: String?,
+        includeScriptModule: Boolean
     ): String {
+        val modules = JSONArray().apply {
+            put(
+                JSONObject().apply {
+                    put("type", moduleType)
+                    put("uuid", UUID.randomUUID().toString())
+                    put("version", JSONArray().put(1).put(0).put(0))
+                }
+            )
+            if (includeScriptModule) {
+                put(
+                    JSONObject().apply {
+                        put("type", "script")
+                        put("language", "javascript")
+                        put("uuid", UUID.randomUUID().toString())
+                        put("entry", "scripts/main.js")
+                        put("version", JSONArray().put(1).put(0).put(0))
+                    }
+                )
+            }
+        }
+
+        val dependencies = JSONArray().apply {
+            if (dependencyUuid != null) {
+                put(
+                    JSONObject().apply {
+                        put("uuid", dependencyUuid)
+                        put("version", JSONArray().put(1).put(0).put(0))
+                    }
+                )
+            }
+            if (includeScriptModule) {
+                put(
+                    JSONObject().apply {
+                        put("module_name", "@minecraft/server")
+                        put("version", "1.14.0")
+                    }
+                )
+                put(
+                    JSONObject().apply {
+                        put("module_name", "@minecraft/server-ui")
+                        put("version", "1.3.0")
+                    }
+                )
+            }
+        }
+
         val root = JSONObject().apply {
             put("format_version", 2)
             put(
@@ -727,32 +915,15 @@ class JavaToBedrockConverter(private val context: Context) {
                     put("description", description)
                     put("uuid", uuid)
                     put("version", JSONArray().put(1).put(0).put(0))
-                    put("min_engine_version", JSONArray().put(1).put(20).put(50))
+                    put("min_engine_version", JSONArray().put(1).put(21).put(0))
                 }
             )
-            put(
-                "modules",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("type", moduleType)
-                        put("uuid", UUID.randomUUID().toString())
-                        put("version", JSONArray().put(1).put(0).put(0))
-                    }
-                )
-            )
-            if (dependencyUuid != null) {
-                put(
-                    "dependencies",
-                    JSONArray().put(
-                        JSONObject().apply {
-                            put("uuid", dependencyUuid)
-                            put("version", JSONArray().put(1).put(0).put(0))
-                        }
-                    )
-                )
+            put("modules", modules)
+            if (dependencies.length() > 0) {
+                put("dependencies", dependencies)
             }
         }
-        return root.toString(2)
+        return root.toString(2).replace("\\/", "/")
     }
 
     private fun buildCompatibilityReport(
@@ -765,16 +936,18 @@ class JavaToBedrockConverter(private val context: Context) {
         javaClasses: Int,
         mixinRefs: Int,
         generatedItemsCount: Int,
-        detectedFeatures: Set<String>
+        detectedFeatures: Set<String>,
+        interactive: InteractiveGenerationResult
     ): CompatibilityReport {
         val findings = mutableListOf<CompatibilityFinding>()
+        findings.addAll(interactive.findings)
 
         if (texturesCount > 0) {
             findings.add(
                 CompatibilityFinding(
                     category = "Assets",
                     title = "Translated $texturesCount PNG Textures",
-                    detail = "Mapped Java item/block sprites to Bedrock item_texture.json & terrain_texture.json atlases.",
+                    detail = "Mapped Java item/block/entity sprites to Bedrock atlases.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -783,8 +956,8 @@ class JavaToBedrockConverter(private val context: Context) {
             findings.add(
                 CompatibilityFinding(
                     category = "3D Geometry",
-                    title = "Converted $modelsCount JSON Models",
-                    detail = "Translated Java cuboid model elements into Bedrock 1.12.0 .geo.json bones.",
+                    title = "Converted $modelsCount 3D Models",
+                    detail = "Preserved native .geo.json rigs plus Java cuboid rotations, texture sizes, and per-face UVs.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -794,7 +967,7 @@ class JavaToBedrockConverter(private val context: Context) {
                 CompatibilityFinding(
                     category = "Behavior Pack",
                     title = "Generated $generatedItemsCount Items & $recipesCount Recipes",
-                    detail = "Emitted Bedrock 1.20.50 item definitions and crafting_table recipe descriptors.",
+                    detail = "Emitted Bedrock 1.21.0 item definitions and crafting_table recipes.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -814,7 +987,7 @@ class JavaToBedrockConverter(private val context: Context) {
                 CompatibilityFinding(
                     category = "JVM Bytecode",
                     title = "Detected $javaClasses Java Classes",
-                    detail = "Java bytecode cannot execute natively in Bedrock Engine; custom tick logic is stubbed cleanly.",
+                    detail = "Bedrock cannot run raw Java bytecode; interactive vehicles, blocks, and UI hooks were bridged with Bedrock Script API instead.",
                     severity = if (javaClasses > 40) FindingSeverity.UNSUPPORTED else FindingSeverity.WARNING
                 )
             )
@@ -824,29 +997,37 @@ class JavaToBedrockConverter(private val context: Context) {
                 CompatibilityFinding(
                     category = "Engine Hooks",
                     title = "Java-Only Hooks (${detectedFeatures.joinToString().ifBlank { "$mixinRefs Mixins" }})",
-                    detail = "Bytecode mixins and Blaze3D shaders require manual Bedrock Script API / RenderDragon porting.",
+                    detail = "Bytecode mixins, Blaze3D shaders, and embedded Chromium browsers cannot run inside Bedrock Engine directly.",
                     severity = FindingSeverity.WARNING
                 )
             )
         }
 
-        val assetWeight = (texturesCount + modelsCount + recipesCount + langCount + soundsCount)
+        val assetWeight = (texturesCount + modelsCount + recipesCount + langCount + soundsCount) +
+            (interactive.vehiclesCount * 6) + (interactive.displayScreensCount * 5) + (interactive.interactiveBlocksCount * 3)
         val rawScore = when {
+            interactive.detectedWebMediaLimitation -> 58
             javaClasses == 0 && assetWeight > 0 -> 100
             javaClasses == 0 -> 95
             else -> {
-                val base = 92
-                val classPenalty = (javaClasses / 6).coerceAtMost(32)
-                val mixinPenalty = (mixinRefs * 5).coerceAtMost(20)
-                val assetBonus = (assetWeight / 4).coerceAtMost(18)
-                (base - classPenalty - mixinPenalty + assetBonus).coerceIn(32, 96)
+                val base = 90
+                val classPenalty = (javaClasses / 8).coerceAtMost(26)
+                val mixinPenalty = (mixinRefs * 4).coerceAtMost(18)
+                val interactiveBonus = if (interactive.hasScriptApi) 12 else 0
+                val assetBonus = (assetWeight / 5).coerceAtMost(14)
+                (base - classPenalty - mixinPenalty + interactiveBonus + assetBonus).coerceIn(38, 96)
             }
         }
 
         val summary = when {
-            rawScore >= 90 -> "Full asset & data compatibility. Ready for immediate one-tap Bedrock injection."
-            rawScore >= 70 -> "High visual & recipe compatibility. Minor Java event hooks were stubbed safely."
-            else -> "Assets, models, and items converted cleanly; complex JVM Mixin/shader logic requires Bedrock Script API."
+            interactive.detectedWebMediaLimitation ->
+                "Interactive screen block & UI controls generated, but Bedrock blocks live web browsing/video streaming (CEF/WaterFrames) natively."
+            interactive.vehiclesCount > 0 ->
+                "Converted ${interactive.vehiclesCount} driveable vehicle(s) with seats, steering, wheel animations, and Script API controls. Enable both RP & BP in your world!"
+            rawScore >= 85 ->
+                "High interactive & asset compatibility with Bedrock 1.21 Script API bridge. Apply both RP & BP to play."
+            else ->
+                "Assets, 3D models, and interactive Bedrock wrappers built cleanly; deep JVM bytecode hooks need custom scripting."
         }
 
         return CompatibilityReport(
@@ -862,6 +1043,10 @@ class JavaToBedrockConverter(private val context: Context) {
             soundsConverted = soundsCount,
             javaClassCount = javaClasses,
             mixinCount = mixinRefs,
+            vehiclesGenerated = interactive.vehiclesCount,
+            interactiveBlocksGenerated = interactive.displayScreensCount + interactive.interactiveBlocksCount,
+            scriptsGenerated = if (interactive.hasScriptApi) 1 else 0,
+            animationsGenerated = interactive.animationsCount,
             findings = findings,
             summaryNote = summary
         )
