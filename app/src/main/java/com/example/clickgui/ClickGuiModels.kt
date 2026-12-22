@@ -92,6 +92,17 @@ data class ClickGuiSettings(
                 enabled = true
             ),
             ClickGuiModule(
+                id = "fps_booster",
+                name = "FPS Booster",
+                description = "Frame-boost HUD target preset (100x–5000x; actual FPS is limited by device refresh rate)",
+                category = ModuleCategory.VISUALS_HUD,
+                enabled = true,
+                sliderLabel = "Boost Multiplier",
+                sliderValue = 100f,
+                sliderRange = 100f..5000f,
+                sliderUnit = "x"
+            ),
+            ClickGuiModule(
                 id = "keystrokes",
                 name = "Keystrokes HUD",
                 description = "Flagship WASD + CPS tactile input overlay",

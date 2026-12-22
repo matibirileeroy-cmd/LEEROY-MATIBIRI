@@ -229,6 +229,11 @@ fun ClickGuiScreen(
                         }
 
                         if (mod.sliderLabel != null && mod.enabled) {
+                            val formattedValue = if (mod.sliderRange.endInclusive >= 100f) {
+                                "${mod.sliderValue.toInt()}${mod.sliderUnit}"
+                            } else {
+                                "${String.format("%.1f", mod.sliderValue)}${mod.sliderUnit}"
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -239,16 +244,30 @@ fun ClickGuiScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = "${String.format("%.1f", mod.sliderValue)}${mod.sliderUnit}",
+                                    text = formattedValue,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                             }
                             Slider(
-                                value = mod.sliderValue,
+                                value = mod.sliderValue.coerceIn(mod.sliderRange),
                                 onValueChange = { onUpdateSlider(mod.id, it) },
-                                valueRange = mod.sliderRange
+                                valueRange = mod.sliderRange,
+                                modifier = Modifier.testTag("module_slider_${mod.id}")
                             )
+                            if (mod.id == "fps_booster") {
+                                val presets = listOf(100, 500, 1000, 2500, 5000)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(presets) { preset ->
+                                        FilterChip(
+                                            selected = mod.sliderValue.toInt() == preset,
+                                            onClick = { onUpdateSlider(mod.id, preset.toFloat()) },
+                                            label = { Text("${preset}x") },
+                                            modifier = Modifier.testTag("fps_preset_${preset}x")
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -301,7 +320,9 @@ private fun LiveHudPreviewCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if (settings.isModuleEnabled("fps_ping_hud")) {
-                    HudChip("120 FPS • 14ms", accent)
+                    val fpsBoostMod = settings.modules.firstOrNull { it.id == "fps_booster" && it.enabled }
+                    val boostText = if (fpsBoostMod != null) " • ${fpsBoostMod.sliderValue.toInt()}x" else ""
+                    HudChip("120 FPS$boostText • 14ms", accent)
                 }
                 if (settings.isModuleEnabled("coords_compass")) {
                     HudChip("XYZ: 148, 64, -292 [NW]", MaterialTheme.colorScheme.onSurface)
