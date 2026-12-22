@@ -24,6 +24,18 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'cmdline-tools;latest platform-tools'
+
+      - name: Install cmdline-tools & Accept SDK Licenses
+        run: |
+          set +o pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "cmdline-tools;latest" "platform-tools"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
