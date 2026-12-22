@@ -10,6 +10,8 @@ enum class InteractiveArchetype {
     DISPLAY_SCREEN,
     SEAT_FURNITURE,
     INTERACTIVE_BLOCK,
+    MOB_HOSTILE,
+    MOB_FRIENDLY,
     ACTION_ITEM
 }
 
@@ -227,6 +229,7 @@ object BedrockInteractiveGenerator {
         val screens = mutableListOf<DetectedModAsset>()
         val seats = mutableListOf<DetectedModAsset>()
         val interactiveBlocks = mutableListOf<DetectedModAsset>()
+        val mobs = mutableListOf<DetectedModAsset>()
         val actionItems = mutableListOf<String>()
 
         var animationsCount = 0
@@ -239,7 +242,9 @@ object BedrockInteractiveGenerator {
                 it.archetype == InteractiveArchetype.VEHICLE_AIR ||
                 it.archetype == InteractiveArchetype.VEHICLE_WATER ||
                 it.archetype == InteractiveArchetype.DISPLAY_SCREEN ||
-                it.archetype == InteractiveArchetype.SEAT_FURNITURE
+                it.archetype == InteractiveArchetype.SEAT_FURNITURE ||
+                it.archetype == InteractiveArchetype.MOB_HOSTILE ||
+                it.archetype == InteractiveArchetype.MOB_FRIENDLY
         }
         if (hasAnyEntity) {
             renderControllers.put(
@@ -340,9 +345,10 @@ object BedrockInteractiveGenerator {
             rpFiles["animation_controllers/$safeModId.vehicle.animation_controllers.json"] = animCtrl.toString(2).toByteArray()
         }
 
-        // Fallback default chassis geometry for vehicles that lacked a .geo.json model
+        // Fallback default geometries for assets that lacked a .geo.json model
         var emittedFallbackCarGeo = false
         var emittedFallbackScreenGeo = false
+        var emittedFallbackMobGeo = false
 
         for (asset in selectedAssets) {
             val fullEntityId = "$safeModId:${asset.id}"
@@ -477,9 +483,65 @@ object BedrockInteractiveGenerator {
                     langEntries["tile.$fullEntityId.name"] = asset.displayName
                 }
 
+                InteractiveArchetype.MOB_HOSTILE,
+                InteractiveArchetype.MOB_FRIENDLY -> {
+                    mobs.add(asset)
+                    val hostile = asset.archetype == InteractiveArchetype.MOB_HOSTILE
+                    val geoId = asset.geoIdentifier ?: run {
+                        if (!emittedFallbackMobGeo) {
+                            rpFiles["models/entity/${safeModId}_mob_body.geo.json"] =
+                                buildFallbackMobGeo(safeModId).toByteArray()
+                            emittedFallbackMobGeo = true
+                        }
+                        "geometry.$safeModId.mob_body"
+                    }
+                    val texPath = asset.texturePath ?: ensureFallbackTexture(
+                        rpFiles = rpFiles,
+                        texPath = "textures/entity/${safeModId}_${asset.id}",
+                        rgb = if (hostile) 0xDC2626 else 0x22C55E
+                    )
+                    bpFiles["entities/${asset.id}.json"] = BedrockContentFactory.buildMobBehaviorEntity(
+                        fullId = fullEntityId,
+                        modId = safeModId,
+                        hostile = hostile
+                    ).toByteArray()
+                    rpFiles["entity/${asset.id}.entity.json"] = buildClientEntity(
+                        fullId = fullEntityId,
+                        modId = safeModId,
+                        geoId = geoId,
+                        texturePath = texPath,
+                        useVehicleAnimations = true,
+                        eggBase = if (hostile) "#EF4444" else "#22C55E",
+                        eggOverlay = "#0F172A"
+                    ).toByteArray()
+                    langEntries["entity.$fullEntityId.name"] = asset.displayName
+                    langEntries["item.spawn_egg.entity.$fullEntityId.name"] = "Spawn ${asset.displayName}"
+                }
+
                 InteractiveArchetype.ACTION_ITEM -> {
                     actionItems.add(fullEntityId)
                 }
+            }
+        }
+
+        // Emit universal interactive placeable blocks for remaining block textures (capped at 48)
+        var genericBlocksCount = 0
+        for ((rawBlockName, _) in blockTextures) {
+            if (genericBlocksCount >= 48) break
+            val bId = sanitizeId(rawBlockName)
+            val blockPath = "blocks/$bId.json"
+            if (bId.length >= 2 && !bpFiles.containsKey(blockPath)) {
+                val fullBlockId = "$safeModId:$bId"
+                val geoId = availableGeos[rawBlockName]
+                    ?: availableGeos.entries.firstOrNull { sanitizeId(it.key) == bId }?.value
+                bpFiles[blockPath] = BedrockContentFactory.buildGenericBlockJson(
+                    fullId = fullBlockId,
+                    modId = safeModId,
+                    textureKey = "$safeModId:$bId",
+                    geoId = geoId
+                ).toByteArray()
+                langEntries.putIfAbsent("tile.$fullBlockId.name", prettyName(bId))
+                genericBlocksCount++
             }
         }
 
@@ -488,8 +550,26 @@ object BedrockInteractiveGenerator {
             bpFiles["entities/velocity_seat_anchor.json"] = buildSeatAnchorEntityJson("$safeModId:seat_anchor").toByteArray()
         }
 
-        // Ensure universal controller wrench item for vehicles & screens
-        val hasAnyInteractive = vehicles.isNotEmpty() || screens.isNotEmpty() || seats.isNotEmpty() || interactiveBlocks.isNotEmpty()
+        // Classify interactive action item archetypes from itemTextures
+        val gunIds = mutableListOf<String>()
+        val wandIds = mutableListOf<String>()
+        val throwableIds = mutableListOf<String>()
+        val backpackIds = mutableListOf<String>()
+        for (rawItem in itemTextures.keys) {
+            val shortId = sanitizeId(rawItem)
+            val fullItemId = "$safeModId:$shortId"
+            when {
+                BedrockContentFactory.RANGED_GUN_KEYS.any { shortId.contains(it) } -> gunIds.add(fullItemId)
+                BedrockContentFactory.MAGIC_WAND_KEYS.any { shortId.contains(it) } -> wandIds.add(fullItemId)
+                BedrockContentFactory.THROWABLE_KEYS.any { shortId.contains(it) } -> throwableIds.add(fullItemId)
+                BedrockContentFactory.BACKPACK_KEYS.any { shortId.contains(it) } -> backpackIds.add(fullItemId)
+            }
+        }
+
+        // Ensure universal controller wrench item for vehicles, screens, mobs, & blocks
+        val hasAnyInteractive = vehicles.isNotEmpty() || screens.isNotEmpty() ||
+            seats.isNotEmpty() || interactiveBlocks.isNotEmpty() ||
+            mobs.isNotEmpty() || genericBlocksCount > 0
         if (hasAnyInteractive) {
             val wrenchId = "$safeModId:velocity_controller"
             bpFiles["items/velocity_controller.json"] = buildActionKeyItem(
@@ -510,12 +590,13 @@ object BedrockInteractiveGenerator {
         }
 
         // Collect all interactive items for Script API trigger
-        itemTextures.keys.take(32).forEach { shortName ->
+        itemTextures.keys.take(48).forEach { shortName ->
             actionItems.add("$safeModId:${sanitizeId(shortName)}")
         }
 
         // Generate real Bedrock Script API module (scripts/main.js)
-        val shouldGenerateScript = hasAnyInteractive || actionItems.isNotEmpty()
+        val shouldGenerateScript = hasAnyInteractive || actionItems.isNotEmpty() ||
+            gunIds.isNotEmpty() || wandIds.isNotEmpty() || throwableIds.isNotEmpty() || backpackIds.isNotEmpty()
         if (shouldGenerateScript) {
             val scriptJs = buildScriptApiMainJs(
                 modId = safeModId,
@@ -524,6 +605,10 @@ object BedrockInteractiveGenerator {
                 screens = screens,
                 seats = seats,
                 interactiveBlocks = interactiveBlocks,
+                guns = gunIds,
+                wands = wandIds,
+                throwables = throwableIds,
+                backpacks = backpackIds,
                 soundIds = soundIds
             )
             bpFiles["scripts/main.js"] = scriptJs.toByteArray()
@@ -541,6 +626,18 @@ object BedrockInteractiveGenerator {
                 )
             )
         }
+        if (mobs.isNotEmpty()) {
+            val hostileCount = mobs.count { it.archetype == InteractiveArchetype.MOB_HOSTILE }
+            val friendlyCount = mobs.size - hostileCount
+            findings.add(
+                CompatibilityFinding(
+                    category = "Mobs & Entities",
+                    title = "Generated ${mobs.size} AI Mob(s) ($hostileCount hostile, $friendlyCount pet/NPC)",
+                    detail = "Added Bedrock AI behaviors (melee/target tracking or tame/follow), health, collision boxes, animations, and spawn eggs.",
+                    severity = FindingSeverity.CONVERTED
+                )
+            )
+        }
         if (screens.isNotEmpty()) {
             findings.add(
                 CompatibilityFinding(
@@ -551,12 +648,22 @@ object BedrockInteractiveGenerator {
                 )
             )
         }
-        if (seats.isNotEmpty() || interactiveBlocks.isNotEmpty()) {
+        if (seats.isNotEmpty() || interactiveBlocks.isNotEmpty() || genericBlocksCount > 0) {
             findings.add(
                 CompatibilityFinding(
                     category = "Interactive Blocks",
-                    title = "Generated ${seats.size} Seat(s) & ${interactiveBlocks.size} Usable Block(s)",
+                    title = "Generated ${seats.size} Seat(s) & ${interactiveBlocks.size + genericBlocksCount} Placeable Block(s)",
                     detail = "Wired custom_components onPlayerInteract events via Bedrock 1.21 Script API so blocks respond when tapped.",
+                    severity = FindingSeverity.CONVERTED
+                )
+            )
+        }
+        if (gunIds.isNotEmpty() || wandIds.isNotEmpty() || throwableIds.isNotEmpty() || backpackIds.isNotEmpty()) {
+            findings.add(
+                CompatibilityFinding(
+                    category = "Weapons, Magic & Gear",
+                    title = "Wired ${gunIds.size} Gun(s), ${wandIds.size} Wand(s), ${throwableIds.size} Throwable(s), ${backpackIds.size} Backpack(s)",
+                    detail = "Added projectile launching, elemental buffs/dashes, throwables, and persistent backpack stash menus via Script API itemUse.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -566,7 +673,7 @@ object BedrockInteractiveGenerator {
                 CompatibilityFinding(
                     category = "Script API Engine",
                     title = "Bundled @minecraft/server + UI Bridge",
-                    detail = "Generated scripts/main.js with dynamic properties, vehicle boost/horn/pickup UI, and interactive block forms.",
+                    detail = "Generated scripts/main.js with dynamic properties, vehicle boost/horn/pickup UI, weapons/magic/backpacks, and interactive block forms.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -588,7 +695,7 @@ object BedrockInteractiveGenerator {
             langEntries = langEntries,
             vehiclesCount = vehicles.size,
             displayScreensCount = screens.size,
-            interactiveBlocksCount = seats.size + interactiveBlocks.size,
+            interactiveBlocksCount = seats.size + interactiveBlocks.size + genericBlocksCount,
             actionItemsCount = actionItems.distinct().size,
             animationsCount = animationsCount,
             hasScriptApi = shouldGenerateScript,
@@ -608,6 +715,9 @@ object BedrockInteractiveGenerator {
         GROUND_VEHICLE_KEYS.any { id.contains(it) } -> InteractiveArchetype.VEHICLE_GROUND
         DISPLAY_SCREEN_KEYS.any { id.contains(it) } -> InteractiveArchetype.DISPLAY_SCREEN
         SEAT_KEYS.any { id.contains(it) } -> InteractiveArchetype.SEAT_FURNITURE
+        BedrockContentFactory.isMobAsset(id) ->
+            if (BedrockContentFactory.isHostileMob(id)) InteractiveArchetype.MOB_HOSTILE
+            else InteractiveArchetype.MOB_FRIENDLY
         INTERACTIVE_BLOCK_KEYS.any { id.contains(it) } -> InteractiveArchetype.INTERACTIVE_BLOCK
         isDisplayMod -> InteractiveArchetype.DISPLAY_SCREEN
         isVehicleMod && !id.contains("item") && !id.contains("part") && !id.contains("key") -> InteractiveArchetype.VEHICLE_GROUND
@@ -951,6 +1061,48 @@ object BedrockInteractiveGenerator {
         }.toString(2)
     }
 
+    private fun buildFallbackMobGeo(modId: String): String {
+        val cubes = JSONArray().apply {
+            put(cube(origin = listOf(-4, 0, -2), size = listOf(4, 12, 4)))
+            put(cube(origin = listOf(0, 0, -2), size = listOf(4, 12, 4)))
+            put(cube(origin = listOf(-4, 12, -2), size = listOf(8, 12, 4)))
+            put(cube(origin = listOf(-8, 12, -2), size = listOf(4, 12, 4)))
+            put(cube(origin = listOf(4, 12, -2), size = listOf(4, 12, 4)))
+            put(cube(origin = listOf(-4, 24, -4), size = listOf(8, 8, 8)))
+        }
+        return JSONObject().apply {
+            put("format_version", "1.12.0")
+            put(
+                "minecraft:geometry",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put(
+                            "description",
+                            JSONObject().apply {
+                                put("identifier", "geometry.$modId.mob_body")
+                                put("texture_width", 64)
+                                put("texture_height", 64)
+                                put("visible_bounds_width", 2)
+                                put("visible_bounds_height", 3)
+                                put("visible_bounds_offset", JSONArray().put(0).put(1.5).put(0))
+                            }
+                        )
+                        put(
+                            "bones",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("name", "root")
+                                    put("pivot", JSONArray().put(0).put(0).put(0))
+                                    put("cubes", cubes)
+                                }
+                            )
+                        )
+                    }
+                )
+            )
+        }.toString(2)
+    }
+
     private fun buildFallbackScreenGeo(modId: String): String {
         val cubes = JSONArray().apply {
             // 16:9 widescreen display frame
@@ -1050,6 +1202,10 @@ object BedrockInteractiveGenerator {
         screens: List<DetectedModAsset>,
         seats: List<DetectedModAsset>,
         interactiveBlocks: List<DetectedModAsset>,
+        guns: List<String>,
+        wands: List<String>,
+        throwables: List<String>,
+        backpacks: List<String>,
         soundIds: List<String>
     ): String {
         val vehicleKeysJson = JSONArray().apply {
@@ -1063,6 +1219,10 @@ object BedrockInteractiveGenerator {
         val seatIdsJson = JSONArray().apply {
             seats.forEach { put("$modId:${it.id}") }
         }.toString()
+        val gunIdsJson = JSONArray().apply { guns.forEach { put(it) } }.toString()
+        val wandIdsJson = JSONArray().apply { wands.forEach { put(it) } }.toString()
+        val throwableIdsJson = JSONArray().apply { throwables.forEach { put(it) } }.toString()
+        val backpackIdsJson = JSONArray().apply { backpacks.forEach { put(it) } }.toString()
         val firstSound = soundIds.firstOrNull() ?: "random.click"
 
         return """
@@ -1074,9 +1234,53 @@ const MOD_NAME = "${modName.replace("\"", "\\\"")}";
 const VEHICLE_KEYS = $vehicleKeysJson;
 const SCREEN_IDS = new Set($screenIdsJson);
 const SEAT_IDS = new Set($seatIdsJson);
+const GUN_IDS = new Set($gunIdsJson);
+const WAND_IDS = new Set($wandIdsJson);
+const THROWABLE_IDS = new Set($throwableIdsJson);
+const BACKPACK_IDS = new Set($backpackIdsJson);
 const CONTROLLER_ID = MOD_ID + ":velocity_controller";
 const SEAT_ENTITY_ID = MOD_ID + ":seat_anchor";
 const DEFAULT_SOUND = "$firstSound";
+
+function openBackpackMenu(player, itemId) {
+  const key = "vbag_" + player.id + "_" + itemId;
+  let notes = "Saved gear & notes";
+  try {
+    const raw = world.getDynamicProperty(key);
+    if (typeof raw === "string") notes = raw;
+  } catch (_) {}
+
+  const form = new ActionFormData()
+    .title(MOD_NAME + " Backpack")
+    .body("Virtual stash note:\n" + notes)
+    .button("Edit Stash Note")
+    .button("Grab Starter Supplies")
+    .button("Heal & Restore Hunger");
+
+  form.show(player).then((res) => {
+    if (res.canceled) return;
+    if (res.selection === 0) {
+      new ModalFormData()
+        .title("Backpack Stash Note")
+        .textField("Note", "Write coordinates or gear list", notes)
+        .show(player).then((mRes) => {
+          if (mRes.canceled) return;
+          try {
+            world.setDynamicProperty(key, String(mRes.formValues[0] || ""));
+          } catch (_) {}
+          player.sendMessage("§a[Velocity]§r Backpack note saved.");
+        });
+    } else if (res.selection === 1) {
+      player.runCommandAsync("give @s torch 16");
+      player.runCommandAsync("give @s cooked_beef 8");
+      player.playSound("random.pop");
+    } else if (res.selection === 2) {
+      player.addEffect("regeneration", 100, { amplifier: 1 });
+      player.addEffect("saturation", 60, { amplifier: 1 });
+      player.playSound("random.orb");
+    }
+  });
+}
 
 function openScreenMenu(player, block) {
   const key = "vscreen_" + block.x + "_" + block.y + "_" + block.z;
@@ -1217,6 +1421,48 @@ world.afterEvents.itemUse.subscribe((ev) => {
     spawned.setRotation({ x: 0, y: player.getRotation().y });
     player.sendMessage("§b[Velocity]§r Spawned " + vMatch.name + "! Tap to ride & drive with WASD / thumbstick.");
     player.playSound("random.pop");
+    return;
+  }
+
+  if (GUN_IDS.has(item.typeId)) {
+    const dir = player.getViewDirection();
+    const head = player.getHeadLocation();
+    const proj = player.dimension.spawnEntity("minecraft:arrow", {
+      x: head.x + dir.x * 1.4,
+      y: head.y + dir.y * 1.4 - 0.1,
+      z: head.z + dir.z * 1.4
+    });
+    proj.applyImpulse({ x: dir.x * 2.8, y: dir.y * 2.8, z: dir.z * 2.8 });
+    player.dimension.playSound("random.explode", player.location, { volume: 0.45, pitch: 1.6 });
+    return;
+  }
+
+  if (WAND_IDS.has(item.typeId)) {
+    const dir = player.getViewDirection();
+    player.applyImpulse({ x: dir.x * 1.2, y: 0.35, z: dir.z * 1.2 });
+    player.addEffect("speed", 120, { amplifier: 1 });
+    player.addEffect("regeneration", 80, { amplifier: 1 });
+    player.dimension.playSound("beacon.power", player.location, { volume: 0.7, pitch: 1.4 });
+    player.sendMessage("§d[Velocity]§r Cast spell with " + item.typeId.split(":")[1].replaceAll("_", " "));
+    return;
+  }
+
+  if (THROWABLE_IDS.has(item.typeId)) {
+    const dir = player.getViewDirection();
+    const head = player.getHeadLocation();
+    const proj = player.dimension.spawnEntity("minecraft:snowball", {
+      x: head.x + dir.x * 1.2,
+      y: head.y + dir.y * 1.2,
+      z: head.z + dir.z * 1.2
+    });
+    proj.applyImpulse({ x: dir.x * 1.9, y: dir.y * 1.9 + 0.25, z: dir.z * 1.9 });
+    player.dimension.playSound("random.bow", player.location);
+    return;
+  }
+
+  if (BACKPACK_IDS.has(item.typeId)) {
+    system.run(() => openBackpackMenu(player, item.typeId));
+    return;
   }
 });
 

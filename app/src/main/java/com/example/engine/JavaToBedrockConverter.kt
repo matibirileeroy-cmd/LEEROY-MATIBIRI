@@ -106,6 +106,8 @@ class JavaToBedrockConverter(private val context: Context) {
             var modelsCount = 0
             var recipesCount = 0
             var soundsCount = 0
+            var functionsCount = 0
+            var lootTablesCount = 0
             var javaClasses = 0
             var mixinRefs = 0
             val detectedFeatures = mutableSetOf<String>()
@@ -259,6 +261,24 @@ class JavaToBedrockConverter(private val context: Context) {
                             recipesCount++
                         }
                     }
+
+                    // Minecraft Functions (.mcfunction)
+                    path.matches(Regex("^data/[^/]+/functions?/.+\\.mcfunction$", RegexOption.IGNORE_CASE)) -> {
+                        val fnName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
+                        bpFiles["functions/${safeModId}_$fnName.mcfunction"] = bytes
+                        functionsCount++
+                    }
+
+                    // Loot Tables (.json)
+                    path.matches(Regex("^data/[^/]+/loot_tables?/.+\\.json$", RegexOption.IGNORE_CASE)) -> {
+                        val ltName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
+                        bpFiles["loot_tables/${safeModId}_$ltName.json"] = bytes
+                        lootTablesCount++
+                    }
                 }
             }
 
@@ -279,37 +299,12 @@ class JavaToBedrockConverter(private val context: Context) {
             rpFiles.putAll(interactive.rpFiles)
             langEntries.putAll(interactive.langEntries)
 
-            // Generate Bedrock item definitions for discovered item textures (avoid overwriting generated spawn keys)
+            // Generate smart Bedrock item definitions (food, armor, weapons, guns, wands, throwables, backpacks, tools)
             itemTextureMap.keys().forEach { fullId ->
                 val shortId = fullId.substringAfter(':')
                 val itemPath = "items/$shortId.json"
                 if (!bpFiles.containsKey(itemPath)) {
-                    val itemJson = JSONObject().apply {
-                        put("format_version", "1.21.0")
-                        put(
-                            "minecraft:item",
-                            JSONObject().apply {
-                                put(
-                                    "description",
-                                    JSONObject().apply {
-                                        put("identifier", fullId)
-                                        put(
-                                            "menu_category",
-                                            JSONObject().put("category", "items")
-                                        )
-                                    }
-                                )
-                                put(
-                                    "components",
-                                    JSONObject().apply {
-                                        put("minecraft:icon", fullId)
-                                        put("minecraft:max_stack_size", 64)
-                                    }
-                                )
-                            }
-                        )
-                    }
-                    bpFiles[itemPath] = itemJson.toString(2).toByteArray()
+                    bpFiles[itemPath] = BedrockContentFactory.buildSmartItemJson(fullId).toByteArray()
                 }
                 generatedItems.add(fullId)
             }
@@ -410,6 +405,8 @@ class JavaToBedrockConverter(private val context: Context) {
                 recipesCount = recipesCount,
                 langCount = langEntries.size,
                 soundsCount = soundsCount,
+                functionsCount = functionsCount,
+                lootTablesCount = lootTablesCount,
                 javaClasses = javaClasses,
                 mixinRefs = mixinRefs,
                 generatedItemsCount = generatedItems.size,
@@ -847,6 +844,18 @@ class JavaToBedrockConverter(private val context: Context) {
                     }.toString(2)
                 }
 
+                type.contains("smelting") ->
+                    BedrockContentFactory.buildFurnaceRecipe(modId, recipeId, src, "furnace", resultItem)
+
+                type.contains("blasting") ->
+                    BedrockContentFactory.buildFurnaceRecipe(modId, recipeId, src, "blast_furnace", resultItem)
+
+                type.contains("smoking") ->
+                    BedrockContentFactory.buildFurnaceRecipe(modId, recipeId, src, "smoker", resultItem)
+
+                type.contains("campfire_cooking") ->
+                    BedrockContentFactory.buildFurnaceRecipe(modId, recipeId, src, "campfire", resultItem)
+
                 else -> null
             }
         }.getOrNull()
@@ -933,6 +942,8 @@ class JavaToBedrockConverter(private val context: Context) {
         recipesCount: Int,
         langCount: Int,
         soundsCount: Int,
+        functionsCount: Int,
+        lootTablesCount: Int,
         javaClasses: Int,
         mixinRefs: Int,
         generatedItemsCount: Int,
@@ -966,8 +977,18 @@ class JavaToBedrockConverter(private val context: Context) {
             findings.add(
                 CompatibilityFinding(
                     category = "Behavior Pack",
-                    title = "Generated $generatedItemsCount Items & $recipesCount Recipes",
-                    detail = "Emitted Bedrock 1.21.0 item definitions and crafting_table recipes.",
+                    title = "Generated $generatedItemsCount Smart Items & $recipesCount Recipes",
+                    detail = "Emitted Bedrock 1.21.0 smart items (food, armor, melee/tools, guns, wands, backpacks) plus crafting & furnace recipes.",
+                    severity = FindingSeverity.CONVERTED
+                )
+            )
+        }
+        if (functionsCount > 0 || lootTablesCount > 0) {
+            findings.add(
+                CompatibilityFinding(
+                    category = "Data Pack Logic",
+                    title = "Imported $functionsCount Function(s) & $lootTablesCount Loot Table(s)",
+                    detail = "Copied Java .mcfunction commands and loot table definitions into the Bedrock Behavior Pack.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
