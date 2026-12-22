@@ -130,7 +130,9 @@ object BedrockInteractiveGenerator {
         entityTextures: Map<String, String>,     // shortId -> texturePath (no ext)
         soundIds: List<String>,                  // registered sound keys
         entryPaths: Set<String>,
-        existingLang: Map<String, String>
+        existingLang: Map<String, String>,
+        modelTextureHints: Map<String, String> = emptyMap(),
+        aiHintsByEntity: Map<String, List<String>> = emptyMap()
     ): InteractiveGenerationResult {
         val safeModId = sanitizeId(modId)
         val bpFiles = linkedMapOf<String, ByteArray>()
@@ -142,21 +144,22 @@ object BedrockInteractiveGenerator {
 
         val candidates = linkedMapOf<String, DetectedModAsset>()
 
-        // 1. Classify models from geo / block / entity assets
+        // 1. Classify models from geo / block / entity / item assets (so item-only ATMs, machines, chairs & cars are never missed!)
         val allNames = linkedSetOf<String>()
         allNames.addAll(availableGeos.keys)
         allNames.addAll(entityTextures.keys)
         allNames.addAll(blockTextures.keys)
-        if (allNames.isEmpty() || isVehicleMod || isDisplayMod) {
-            allNames.addAll(itemTextures.keys)
-        }
+        allNames.addAll(itemTextures.keys)
 
         for (rawName in allNames) {
             val id = sanitizeId(rawName)
             if (id.length < 2) continue
             val isSubPart = SKIP_PART_NAMES.any { part ->
                 id == part || id.endsWith("_$part") || id.startsWith("${part}_")
-            } && !id.contains("car") && !id.contains("truck") && !id.contains("bike") && !id.contains("screen") && !id.contains("frame") && !id.contains("chair")
+            } && !BedrockContentFactory.isMobAsset(id) &&
+                !id.contains("car") && !id.contains("truck") && !id.contains("bike") &&
+                !id.contains("screen") && !id.contains("frame") && !id.contains("chair") &&
+                !id.contains("atm") && !id.contains("machine")
             if (isSubPart) continue
 
             val archetype = classifyAsset(id, isVehicleMod, isDisplayMod)
@@ -164,7 +167,10 @@ object BedrockInteractiveGenerator {
 
             val geoId = availableGeos[rawName]
                 ?: availableGeos.entries.firstOrNull { sanitizeId(it.key) == id || sanitizeId(it.key).contains(id) }?.value
-            val texPath = entityTextures[rawName]
+            val hintTex = modelTextureHints[rawName]
+                ?: modelTextureHints[id]
+            val texPath = hintTex?.let { h -> entityTextures[h] ?: blockTextures[h] ?: itemTextures[h] }
+                ?: entityTextures[rawName]
                 ?: blockTextures[rawName]
                 ?: itemTextures[rawName]
                 ?: entityTextures.entries.firstOrNull { sanitizeId(it.key).contains(id) }?.value
@@ -255,7 +261,11 @@ object BedrockInteractiveGenerator {
                     put("textures", JSONArray().put("Texture.default"))
                 }
             )
-            // Build vehicle driving / wheel spin animation
+            // Build vehicle driving / wheel spin + articulated swinging door animations
+            val wheelSpin = JSONObject().put(
+                "rotation",
+                JSONArray().put("query.anim_time * query.modified_move_speed * 380").put(0).put(0)
+            )
             val animsObj = JSONObject().apply {
                 put(
                     "animation.$safeModId.drive",
@@ -268,16 +278,14 @@ object BedrockInteractiveGenerator {
                                     "root",
                                     JSONObject().put(
                                         "position",
-                                        JSONArray().put(0).put("math.sin(query.anim_time * 320) * query.modified_move_speed * 0.12").put(0)
+                                        JSONArray().put(0).put("math.sin(query.anim_time * 320) * query.modified_move_speed * 0.1").put(0)
                                     )
                                 )
-                                put(
-                                    "wheels",
-                                    JSONObject().put(
-                                        "rotation",
-                                        JSONArray().put("query.anim_time * query.modified_move_speed * 360").put(0).put(0)
-                                    )
-                                )
+                                put("wheels", wheelSpin)
+                                put("wheel_fl", wheelSpin)
+                                put("wheel_fr", wheelSpin)
+                                put("wheel_bl", wheelSpin)
+                                put("wheel_br", wheelSpin)
                             }
                         )
                     }
@@ -292,63 +300,120 @@ object BedrockInteractiveGenerator {
                                 "root",
                                 JSONObject().put(
                                     "position",
-                                    JSONArray().put(0).put("math.sin(query.anim_time * 90) * 0.04").put(0)
+                                    JSONArray().put(0).put("math.sin(query.anim_time * 90) * 0.03").put(0)
                                 )
                             )
+                        )
+                    }
+                )
+                put(
+                    "animation.$safeModId.doors_open",
+                    JSONObject().apply {
+                        put("loop", "hold_on_last_frame")
+                        put(
+                            "bones",
+                            JSONObject()
+                                .put("door_left", JSONObject().put("rotation", JSONArray().put(0).put(-68).put(0)))
+                                .put("door_right", JSONObject().put("rotation", JSONArray().put(0).put(68).put(0)))
+                        )
+                    }
+                )
+                put(
+                    "animation.$safeModId.doors_closed",
+                    JSONObject().apply {
+                        put("loop", "hold_on_last_frame")
+                        put(
+                            "bones",
+                            JSONObject()
+                                .put("door_left", JSONObject().put("rotation", JSONArray().put(0).put(0).put(0)))
+                                .put("door_right", JSONObject().put("rotation", JSONArray().put(0).put(0).put(0)))
                         )
                     }
                 )
             }
             vehicleAnimJson.put("format_version", "1.8.0")
             vehicleAnimJson.put("animations", animsObj)
-            rpFiles["animations/$safeModId.interactive.animation.json"] = vehicleAnimJson.toString(2).toByteArray()
-            animationsCount += 2
+            rpFiles["animations/$safeModId.interactive.animation.json"] = vehicleAnimJson.toString(2).replace("\\/", "/").toByteArray()
+            animationsCount += 4
 
-            // Generate clean animation controller
+            // Generate movement + door animation controllers
             val animCtrl = JSONObject().apply {
                 put("format_version", "1.10.0")
                 put(
                     "animation_controllers",
-                    JSONObject().put(
-                        "controller.animation.$safeModId.vehicle",
-                        JSONObject().apply {
-                            put("initial_state", "idle")
-                            put(
-                                "states",
-                                JSONObject().apply {
-                                    put(
-                                        "idle",
-                                        JSONObject().apply {
-                                            put("animations", JSONArray().put("idle"))
-                                            put(
-                                                "transitions",
-                                                JSONArray().put(JSONObject().put("driving", "query.modified_move_speed > 0.05"))
-                                            )
-                                        }
-                                    )
-                                    put(
-                                        "driving",
-                                        JSONObject().apply {
-                                            put("animations", JSONArray().put("drive"))
-                                            put(
-                                                "transitions",
-                                                JSONArray().put(JSONObject().put("idle", "query.modified_move_speed <= 0.05"))
-                                            )
-                                        }
-                                    )
-                                }
-                            )
-                        }
-                    )
+                    JSONObject()
+                        .put(
+                            "controller.animation.$safeModId.vehicle",
+                            JSONObject().apply {
+                                put("initial_state", "idle")
+                                put(
+                                    "states",
+                                    JSONObject().apply {
+                                        put(
+                                            "idle",
+                                            JSONObject().apply {
+                                                put("animations", JSONArray().put("idle"))
+                                                put(
+                                                    "transitions",
+                                                    JSONArray().put(JSONObject().put("driving", "query.modified_move_speed > 0.05"))
+                                                )
+                                            }
+                                        )
+                                        put(
+                                            "driving",
+                                            JSONObject().apply {
+                                                put("animations", JSONArray().put("drive"))
+                                                put(
+                                                    "transitions",
+                                                    JSONArray().put(JSONObject().put("idle", "query.modified_move_speed <= 0.05"))
+                                                )
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        )
+                        .put(
+                            "controller.animation.$safeModId.doors",
+                            JSONObject().apply {
+                                put("initial_state", "closed")
+                                put(
+                                    "states",
+                                    JSONObject().apply {
+                                        put(
+                                            "closed",
+                                            JSONObject().apply {
+                                                put("animations", JSONArray().put("doors_closed"))
+                                                put(
+                                                    "transitions",
+                                                    JSONArray().put(JSONObject().put("open", "query.property('velocity:doors_open') == true"))
+                                                )
+                                            }
+                                        )
+                                        put(
+                                            "open",
+                                            JSONObject().apply {
+                                                put("animations", JSONArray().put("doors_open"))
+                                                put(
+                                                    "transitions",
+                                                    JSONArray().put(JSONObject().put("closed", "query.property('velocity:doors_open') == false"))
+                                                )
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        )
                 )
             }
-            rpFiles["animation_controllers/$safeModId.vehicle.animation_controllers.json"] = animCtrl.toString(2).toByteArray()
+            rpFiles["animation_controllers/$safeModId.vehicle.animation_controllers.json"] = animCtrl.toString(2).replace("\\/", "/").toByteArray()
         }
 
         // Fallback default geometries for assets that lacked a .geo.json model
         var emittedFallbackCarGeo = false
         var emittedFallbackScreenGeo = false
         var emittedFallbackMobGeo = false
+        val carPalette = listOf(0xE11D48, 0x2563EB, 0x10B981, 0xF59E0B, 0x7C3AED, 0x0EA5E9)
 
         for (asset in selectedAssets) {
             val fullEntityId = "$safeModId:${asset.id}"
@@ -356,20 +421,29 @@ object BedrockInteractiveGenerator {
                 InteractiveArchetype.VEHICLE_GROUND,
                 InteractiveArchetype.VEHICLE_AIR,
                 InteractiveArchetype.VEHICLE_WATER -> {
+                    val vIndex = vehicles.size
                     vehicles.add(asset)
                     val geoId = asset.geoIdentifier ?: run {
                         if (!emittedFallbackCarGeo) {
                             rpFiles["models/entity/${safeModId}_vehicle_chassis.geo.json"] =
-                                buildFallbackVehicleGeo(safeModId).toByteArray()
+                                BedrockModelConverter.buildDetailedCarGeo(safeModId).toByteArray()
                             emittedFallbackCarGeo = true
                         }
                         "geometry.$safeModId.vehicle_chassis"
                     }
-                    val texPath = asset.texturePath ?: ensureFallbackTexture(
-                        rpFiles = rpFiles,
-                        texPath = "textures/entity/${safeModId}_chassis",
-                        rgb = 0x00B4D8
-                    )
+                    // Use the mod's real vehicle texture if available, else generate a painted 64x64 car UV sheet!
+                    val texPath = if (asset.geoIdentifier != null && asset.texturePath != null) {
+                        asset.texturePath
+                    } else if (asset.geoIdentifier == null) {
+                        val paint = carPalette[vIndex % carPalette.size]
+                        val outNoExt = "textures/entity/${safeModId}_${asset.id}_paint"
+                        rpFiles["$outNoExt.png"] = BedrockModelConverter.generateCarTexturePng(paint)
+                        outNoExt
+                    } else {
+                        val outNoExt = "textures/entity/${safeModId}_${asset.id}_paint"
+                        rpFiles["$outNoExt.png"] = BedrockModelConverter.generateCarTexturePng(carPalette[vIndex % carPalette.size])
+                        outNoExt
+                    }
 
                     bpFiles["entities/${asset.id}.json"] = buildVehicleBehaviorEntity(
                         fullId = fullEntityId,
@@ -383,19 +457,23 @@ object BedrockInteractiveGenerator {
                         geoId = geoId,
                         texturePath = texPath,
                         useVehicleAnimations = true,
-                        eggBase = if (asset.archetype == InteractiveArchetype.VEHICLE_AIR) "#38BDF8" else "#00E5FF",
-                        eggOverlay = "#0F172A"
+                        eggBase = if (asset.archetype == InteractiveArchetype.VEHICLE_AIR) "#38BDF8" else "#E11D48",
+                        eggOverlay = "#0F172A",
+                        enableDoors = true
                     ).toByteArray()
 
-                    // Also emit a dedicated spawn key item linked in Script API
+                    // Dedicated spawn key item linked in Script API (itemUseOn surface placement!)
                     val keyId = "$safeModId:${asset.id}_key"
                     bpFiles["items/${asset.id}_key.json"] = buildActionKeyItem(
                         identifier = keyId,
-                        iconKey = itemTextures.keys.firstOrNull()?.let { "$safeModId:$it" } ?: "$safeModId:${asset.id}"
+                        iconKey = itemTextures.keys.firstOrNull { sanitizeId(it).contains(asset.id) || asset.id.contains(sanitizeId(it)) }
+                            ?.let { "$safeModId:$it" }
+                            ?: itemTextures.keys.firstOrNull()?.let { "$safeModId:$it" }
+                            ?: "$safeModId:${asset.id}"
                     ).toByteArray()
                     langEntries["entity.$fullEntityId.name"] = asset.displayName
                     langEntries["item.spawn_egg.entity.$fullEntityId.name"] = "Spawn ${asset.displayName}"
-                    langEntries["item.$keyId.name"] = "${asset.displayName} Key"
+                    langEntries["item.$keyId.name"] = "${asset.displayName} (Place / Key)"
                 }
 
                 InteractiveArchetype.DISPLAY_SCREEN -> {
@@ -449,10 +527,9 @@ object BedrockInteractiveGenerator {
                 InteractiveArchetype.SEAT_FURNITURE -> {
                     seats.add(asset)
                     val geoId = asset.geoIdentifier
-                    val texKey = if (asset.texturePath != null && blockTextures.containsKey(asset.id)) {
-                        "$safeModId:${asset.id}"
-                    } else {
-                        blockTextures.keys.firstOrNull()?.let { "$safeModId:$it" }
+                    val texKey = when {
+                        blockTextures.containsKey(asset.id) || itemTextures.containsKey(asset.id) -> "$safeModId:${asset.id}"
+                        else -> blockTextures.keys.firstOrNull()?.let { "$safeModId:$it" }
                     }
                     bpFiles["blocks/${asset.id}.json"] = buildInteractiveBlockJson(
                         fullId = fullEntityId,
@@ -467,17 +544,16 @@ object BedrockInteractiveGenerator {
 
                 InteractiveArchetype.INTERACTIVE_BLOCK -> {
                     interactiveBlocks.add(asset)
-                    val texKey = if (blockTextures.containsKey(asset.id)) {
-                        "$safeModId:${asset.id}"
-                    } else {
-                        blockTextures.keys.firstOrNull()?.let { "$safeModId:$it" }
+                    val texKey = when {
+                        blockTextures.containsKey(asset.id) || itemTextures.containsKey(asset.id) -> "$safeModId:${asset.id}"
+                        else -> blockTextures.keys.firstOrNull()?.let { "$safeModId:$it" }
                     }
                     bpFiles["blocks/${asset.id}.json"] = buildInteractiveBlockJson(
                         fullId = fullEntityId,
                         modId = safeModId,
                         geometryId = asset.geoIdentifier,
                         textureKey = texKey,
-                        lightEmission = if (asset.id.contains("lamp") || asset.id.contains("light")) 15 else 0,
+                        lightEmission = if (asset.id.contains("lamp") || asset.id.contains("light") || asset.id.contains("atm")) 8 else 0,
                         isDisplay = false
                     ).toByteArray()
                     langEntries["tile.$fullEntityId.name"] = asset.displayName
@@ -485,34 +561,49 @@ object BedrockInteractiveGenerator {
 
                 InteractiveArchetype.MOB_HOSTILE,
                 InteractiveArchetype.MOB_FRIENDLY -> {
+                    val isFirstMob = mobs.isEmpty()
                     mobs.add(asset)
                     val hostile = asset.archetype == InteractiveArchetype.MOB_HOSTILE
+                    val profile = BedrockEntityAiTranslator.buildProfile(
+                        entityId = asset.id,
+                        hostile = hostile,
+                        aiHintsByEntity = aiHintsByEntity
+                    )
                     val geoId = asset.geoIdentifier ?: run {
                         if (!emittedFallbackMobGeo) {
                             rpFiles["models/entity/${safeModId}_mob_body.geo.json"] =
-                                buildFallbackMobGeo(safeModId).toByteArray()
+                                BedrockEntityAiTranslator.buildArticulatedMobGeo(safeModId).toByteArray()
                             emittedFallbackMobGeo = true
                         }
                         "geometry.$safeModId.mob_body"
+                    }
+                    if (isFirstMob) {
+                        rpFiles["animations/$safeModId.entity.animation.json"] =
+                            BedrockEntityAiTranslator.buildEntityAnimationsJson(safeModId).toByteArray()
+                        rpFiles["animation_controllers/$safeModId.entity.animation_controllers.json"] =
+                            BedrockEntityAiTranslator.buildEntityAnimationControllerJson(safeModId).toByteArray()
+                        animationsCount += 6
                     }
                     val texPath = asset.texturePath ?: ensureFallbackTexture(
                         rpFiles = rpFiles,
                         texPath = "textures/entity/${safeModId}_${asset.id}",
                         rgb = if (hostile) 0xDC2626 else 0x22C55E
                     )
-                    bpFiles["entities/${asset.id}.json"] = BedrockContentFactory.buildMobBehaviorEntity(
+                    bpFiles["entities/${asset.id}.json"] = BedrockEntityAiTranslator.buildBehaviorEntityWithComponentGroups(
                         fullId = fullEntityId,
                         modId = safeModId,
-                        hostile = hostile
+                        profile = profile
                     ).toByteArray()
                     rpFiles["entity/${asset.id}.entity.json"] = buildClientEntity(
                         fullId = fullEntityId,
                         modId = safeModId,
                         geoId = geoId,
                         texturePath = texPath,
-                        useVehicleAnimations = true,
+                        useVehicleAnimations = false,
                         eggBase = if (hostile) "#EF4444" else "#22C55E",
-                        eggOverlay = "#0F172A"
+                        eggOverlay = "#0F172A",
+                        enableDoors = false,
+                        useEntityAiAnimations = true
                     ).toByteArray()
                     langEntries["entity.$fullEntityId.name"] = asset.displayName
                     langEntries["item.spawn_egg.entity.$fullEntityId.name"] = "Spawn ${asset.displayName}"
@@ -594,6 +685,35 @@ object BedrockInteractiveGenerator {
             actionItems.add("$safeModId:${sanitizeId(shortName)}")
         }
 
+        // Emit universal placeable prop entity so ANY Java mod item can be placed in the world (Sneak + Tap)
+        val hasPlaceableItems = itemTextures.isNotEmpty()
+        if (hasPlaceableItems) {
+            val placedId = "$safeModId:placed_item"
+            bpFiles["entities/placed_item.json"] = buildDisplayEntityJson(placedId).toByteArray()
+            val propTex = itemTextures.values.firstOrNull()
+                ?: blockTextures.values.firstOrNull()
+                ?: ensureFallbackTexture(rpFiles, "textures/entity/${safeModId}_prop", 0x38BDF8)
+            val propGeo = "geometry.$safeModId.placed_prop"
+            rpFiles["models/entity/${safeModId}_placed_prop.geo.json"] = buildPlacedPropGeo(propGeo).toByteArray()
+            rpFiles["entity/placed_item.entity.json"] = buildClientEntity(
+                fullId = placedId,
+                modId = safeModId,
+                geoId = propGeo,
+                texturePath = propTex,
+                useVehicleAnimations = false,
+                eggBase = "#38BDF8",
+                eggOverlay = "#0F172A",
+                enableDoors = false
+            ).toByteArray()
+            langEntries["entity.$placedId.name"] = "${prettyName(modName)} Placed Item"
+        }
+
+        // Collect ALL generated block IDs so every screen, seat, ATM, machine & block is placeable on tap!
+        val allPlaceableBlockIds = bpFiles.keys
+            .filter { it.startsWith("blocks/") && it.endsWith(".json") }
+            .map { "$safeModId:${it.removePrefix("blocks/").removeSuffix(".json")}" }
+            .take(128)
+
         // Generate real Bedrock Script API module (scripts/main.js)
         val shouldGenerateScript = hasAnyInteractive || actionItems.isNotEmpty() ||
             gunIds.isNotEmpty() || wandIds.isNotEmpty() || throwableIds.isNotEmpty() || backpackIds.isNotEmpty()
@@ -609,6 +729,7 @@ object BedrockInteractiveGenerator {
                 wands = wandIds,
                 throwables = throwableIds,
                 backpacks = backpackIds,
+                placeableBlocks = allPlaceableBlockIds,
                 soundIds = soundIds
             )
             bpFiles["scripts/main.js"] = scriptJs.toByteArray()
@@ -620,8 +741,8 @@ object BedrockInteractiveGenerator {
             findings.add(
                 CompatibilityFinding(
                     category = "Driveable Vehicles",
-                    title = "Generated ${vehicles.size} Rideable Entity Pack(s)",
-                    detail = "Built $names with minecraft:rideable, input_ground_controlled steering, driver/passenger seats, wheel animations, and spawn keys.",
+                    title = "Generated ${vehicles.size} Articulated Vehicle(s)",
+                    detail = "Built $names with multi-part car geometry, spinning wheels, swinging door_left/door_right animations, trunk storage, painted 64x64 textures, and surface-exact key placement.",
                     severity = FindingSeverity.CONVERTED
                 )
             )
@@ -800,6 +921,14 @@ object BedrockInteractiveGenerator {
             )
         }
 
+        val properties = JSONObject().put(
+            "velocity:doors_open",
+            JSONObject()
+                .put("type", "bool")
+                .put("client_sync", true)
+                .put("default", false)
+        )
+
         return JSONObject().apply {
             put("format_version", "1.21.0")
             put(
@@ -812,12 +941,13 @@ object BedrockInteractiveGenerator {
                             put("is_spawnable", true)
                             put("is_summonable", true)
                             put("is_experimental", false)
+                            put("properties", properties)
                         }
                     )
                     put("components", components)
                 }
             )
-        }.toString(2)
+        }.toString(2).replace("\\/", "/")
     }
 
     private fun buildDisplayEntityJson(fullId: String): String = JSONObject().apply {
@@ -893,7 +1023,9 @@ object BedrockInteractiveGenerator {
         texturePath: String,
         useVehicleAnimations: Boolean,
         eggBase: String,
-        eggOverlay: String
+        eggOverlay: String,
+        enableDoors: Boolean = false,
+        useEntityAiAnimations: Boolean = false
     ): String {
         val desc = JSONObject().apply {
             put("identifier", fullId)
@@ -908,24 +1040,73 @@ object BedrockInteractiveGenerator {
                     .put("overlay_color", eggOverlay)
             )
             if (useVehicleAnimations) {
-                put(
-                    "animations",
-                    JSONObject()
-                        .put("drive", "animation.$modId.drive")
-                        .put("idle", "animation.$modId.idle")
-                        .put("move_ctrl", "controller.animation.$modId.vehicle")
-                )
-                put(
-                    "scripts",
-                    JSONObject().put("animate", JSONArray().put("move_ctrl"))
-                )
+                val anims = JSONObject()
+                    .put("drive", "animation.$modId.drive")
+                    .put("idle", "animation.$modId.idle")
+                    .put("move_ctrl", "controller.animation.$modId.vehicle")
+                val animate = JSONArray().put("move_ctrl")
+                if (enableDoors) {
+                    anims.put("doors_open", "animation.$modId.doors_open")
+                    anims.put("doors_closed", "animation.$modId.doors_closed")
+                    anims.put("door_ctrl", "controller.animation.$modId.doors")
+                    animate.put("door_ctrl")
+                }
+                put("animations", anims)
+                put("scripts", JSONObject().put("animate", animate))
+            } else if (useEntityAiAnimations) {
+                val anims = JSONObject()
+                    .put("entity_idle", "animation.$modId.entity_idle")
+                    .put("entity_walk", "animation.$modId.entity_walk")
+                    .put("entity_attack", "animation.$modId.entity_attack")
+                    .put("entity_sit", "animation.$modId.entity_sit")
+                    .put("entity_fly", "animation.$modId.entity_fly")
+                    .put("entity_swim", "animation.$modId.entity_swim")
+                    .put("entity_ctrl", "controller.animation.$modId.entity_states")
+                put("animations", anims)
+                put("scripts", JSONObject().put("animate", JSONArray().put("entity_ctrl")))
             }
         }
         return JSONObject().apply {
             put("format_version", "1.10.0")
             put("minecraft:client_entity", JSONObject().put("description", desc))
-        }.toString(2)
+        }.toString(2).replace("\\/", "/")
     }
+
+    private fun buildPlacedPropGeo(geoId: String): String = JSONObject()
+        .put("format_version", "1.12.0")
+        .put(
+            "minecraft:geometry",
+            JSONArray().put(
+                JSONObject()
+                    .put(
+                        "description",
+                        JSONObject()
+                            .put("identifier", geoId)
+                            .put("texture_width", 16)
+                            .put("texture_height", 16)
+                            .put("visible_bounds_width", 1.5)
+                            .put("visible_bounds_height", 1.5)
+                            .put("visible_bounds_offset", JSONArray().put(0).put(0.5).put(0))
+                    )
+                    .put(
+                        "bones",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("name", "root")
+                                .put("pivot", JSONArray().put(0).put(0).put(0))
+                                .put(
+                                    "cubes",
+                                    JSONArray().put(
+                                        JSONObject()
+                                            .put("origin", JSONArray().put(-6).put(0).put(-6))
+                                            .put("size", JSONArray().put(12).put(12).put(12))
+                                            .put("uv", JSONArray().put(0).put(0))
+                                    )
+                                )
+                        )
+                    )
+            )
+        ).toString(2).replace("\\/", "/")
 
     private fun buildInteractiveBlockJson(
         fullId: String,
@@ -1206,6 +1387,7 @@ object BedrockInteractiveGenerator {
         wands: List<String>,
         throwables: List<String>,
         backpacks: List<String>,
+        placeableBlocks: List<String>,
         soundIds: List<String>
     ): String {
         val vehicleKeysJson = JSONArray().apply {
@@ -1223,6 +1405,7 @@ object BedrockInteractiveGenerator {
         val wandIdsJson = JSONArray().apply { wands.forEach { put(it) } }.toString()
         val throwableIdsJson = JSONArray().apply { throwables.forEach { put(it) } }.toString()
         val backpackIdsJson = JSONArray().apply { backpacks.forEach { put(it) } }.toString()
+        val placeableBlockIdsJson = JSONArray().apply { placeableBlocks.forEach { put(it) } }.toString()
         val firstSound = soundIds.firstOrNull() ?: "random.click"
 
         return """
@@ -1238,8 +1421,10 @@ const GUN_IDS = new Set($gunIdsJson);
 const WAND_IDS = new Set($wandIdsJson);
 const THROWABLE_IDS = new Set($throwableIdsJson);
 const BACKPACK_IDS = new Set($backpackIdsJson);
+const PLACEABLE_BLOCKS = new Set($placeableBlockIdsJson);
 const CONTROLLER_ID = MOD_ID + ":velocity_controller";
 const SEAT_ENTITY_ID = MOD_ID + ":seat_anchor";
+const PLACED_ITEM_ID = MOD_ID + ":placed_item";
 const DEFAULT_SOUND = "$firstSound";
 
 function openBackpackMenu(player, itemId) {
@@ -1314,29 +1499,57 @@ function openScreenMenu(player, block) {
 }
 
 function openVehicleMenu(player, vehicle) {
+  let doorsOpen = false;
+  try { doorsOpen = vehicle.getProperty("velocity:doors_open") === true; } catch (_) {}
+  const trunkKey = "vtrunk_" + vehicle.id;
+  let trunkNote = "Empty trunk";
+  try {
+    const raw = world.getDynamicProperty(trunkKey);
+    if (typeof raw === "string") trunkNote = raw;
+  } catch (_) {}
+
   const form = new ActionFormData()
     .title(MOD_NAME + " Vehicle")
-    .body("Control " + vehicle.typeId.split(":")[1].replaceAll("_", " "))
+    .body("Control " + vehicle.typeId.split(":")[1].replaceAll("_", " ") + "\nDoors: " + (doorsOpen ? "OPEN" : "CLOSED"))
+    .button(doorsOpen ? "Close Doors" : "Open Doors")
     .button("Turbo Boost")
     .button("Honk Horn")
+    .button("Open Trunk / Upgrade Notes")
     .button("Repair Vehicle")
-    .button("Remove / Pack Up");
+    .button("Pick Up Car (Return Key)");
 
   form.show(player).then((res) => {
     if (res.canceled) return;
     if (res.selection === 0) {
-      const dir = player.getViewDirection();
-      vehicle.applyImpulse({ x: dir.x * 1.4, y: 0.15, z: dir.z * 1.4 });
-      player.playSound("mob.enderdragon.flap");
+      const next = !doorsOpen;
+      try { vehicle.setProperty("velocity:doors_open", next); } catch (_) {}
+      player.dimension.playSound(next ? "random.door_open" : "random.door_close", vehicle.location);
+      player.sendMessage("§b[Velocity]§r Doors " + (next ? "OPENED" : "CLOSED") + ".");
     } else if (res.selection === 1) {
-      player.dimension.playSound("note.bell", vehicle.location);
+      const dir = player.getViewDirection();
+      vehicle.applyImpulse({ x: dir.x * 1.6, y: 0.15, z: dir.z * 1.6 });
+      player.playSound("mob.enderdragon.flap");
     } else if (res.selection === 2) {
+      player.dimension.playSound("note.bell", vehicle.location);
+    } else if (res.selection === 3) {
+      new ModalFormData()
+        .title("Trunk & Vehicle Upgrades")
+        .textField("Trunk / Upgrade Note", "e.g. Fuel, spare tires, turbo v2", trunkNote)
+        .show(player).then((mRes) => {
+          if (mRes.canceled) return;
+          try { world.setDynamicProperty(trunkKey, String(mRes.formValues[0] || "")); } catch (_) {}
+          player.sendMessage("§a[Velocity]§r Saved vehicle trunk note.");
+        });
+    } else if (res.selection === 4) {
       const hp = vehicle.getComponent("minecraft:health");
       if (hp) hp.resetToMaxValue();
       player.sendMessage("§a[Velocity]§r Vehicle repaired.");
-    } else if (res.selection === 3) {
+    } else if (res.selection === 5) {
+      const keyItem = vehicle.typeId + "_key";
       vehicle.remove();
-      player.sendMessage("§e[Velocity]§r Vehicle removed.");
+      player.runCommandAsync("give @s " + keyItem + " 1");
+      player.playSound("random.pop");
+      player.sendMessage("§e[Velocity]§r Car packed back into your inventory.");
     }
   });
 }
@@ -1376,6 +1589,40 @@ function openGlobalController(player) {
   });
 }
 
+function openAtmMenu(player, block) {
+  const key = "vatm_" + player.id;
+  let balance = 0;
+  try {
+    const raw = world.getDynamicProperty(key);
+    if (typeof raw === "number") balance = raw;
+  } catch (_) {}
+
+  new ActionFormData()
+    .title(MOD_NAME + " ATM / Terminal")
+    .body("Balance: $" + balance)
+    .button("Deposit $100")
+    .button("Withdraw $100")
+    .button("Close")
+    .show(player).then((res) => {
+      if (res.canceled) return;
+      if (res.selection === 0) {
+        balance += 100;
+        try { world.setDynamicProperty(key, balance); } catch (_) {}
+        player.playSound("random.orb");
+        player.sendMessage("§a[Velocity ATM]§r Deposited $100. Balance: $" + balance);
+      } else if (res.selection === 1) {
+        if (balance >= 100) {
+          balance -= 100;
+          try { world.setDynamicProperty(key, balance); } catch (_) {}
+          player.playSound("random.pop");
+          player.sendMessage("§e[Velocity ATM]§r Withdrew $100. Balance: $" + balance);
+        } else {
+          player.sendMessage("§c[Velocity ATM]§r Insufficient balance.");
+        }
+      }
+    });
+}
+
 world.beforeEvents.worldInitialize.subscribe((ev) => {
   ev.blockComponentRegistry.registerCustomComponent(MOD_ID + ":interactive_block", {
     onPlayerInteract(e) {
@@ -1383,8 +1630,11 @@ world.beforeEvents.worldInitialize.subscribe((ev) => {
       const block = e.block;
       if (!player || !block) return;
       system.run(() => {
+        const lowerId = block.typeId.toLowerCase();
         if (SCREEN_IDS.has(block.typeId)) {
           openScreenMenu(player, block);
+        } else if (lowerId.includes("atm") || lowerId.includes("vending") || lowerId.includes("terminal") || lowerId.includes("bank")) {
+          openAtmMenu(player, block);
         } else if (SEAT_IDS.has(block.typeId)) {
           const seatPos = { x: block.x + 0.5, y: block.y + 0.1, z: block.z + 0.5 };
           const anchor = block.dimension.spawnEntity(SEAT_ENTITY_ID, seatPos);
@@ -1397,6 +1647,56 @@ world.beforeEvents.worldInitialize.subscribe((ev) => {
       });
     }
   });
+});
+
+world.afterEvents.itemUseOn.subscribe((ev) => {
+  const player = ev.source;
+  const item = ev.itemStack;
+  const block = ev.block;
+  if (!player || !item || !block) return;
+
+  const placePos = {
+    x: block.x + 0.5,
+    y: block.y + 1.0,
+    z: block.z + 0.5
+  };
+
+  // 1. Normal tap: Surface-exact vehicle placement from inventory key
+  const vMatch = VEHICLE_KEYS.find((v) => v.key === item.typeId);
+  if (vMatch) {
+    system.run(() => {
+      const spawned = player.dimension.spawnEntity(vMatch.entity, placePos);
+      spawned.setRotation({ x: 0, y: player.getRotation().y });
+      player.dimension.playSound("random.pop", placePos);
+      player.sendMessage("§b[Velocity]§r Placed " + vMatch.name + "! Tap to drive or Sneak+Tap to open doors & upgrades.");
+    });
+    return;
+  }
+
+  // 2. Normal tap (NO sneaking needed!): Place any ATM, chair, screen, machine, or mod block cleanly
+  if (PLACEABLE_BLOCKS.has(item.typeId)) {
+    system.run(() => {
+      const target = block.above();
+      if (target && target.isAir) {
+        try {
+          target.setType(item.typeId);
+          player.dimension.playSound("dig.stone", placePos);
+        } catch (_) {}
+      }
+    });
+    return;
+  }
+
+  // 3. Sneak + Tap: Place ANY other handheld Java mod item (food, tools, swords, etc.) as a world display prop
+  if (player.isSneaking && item.typeId.startsWith(MOD_ID + ":") && item.typeId !== CONTROLLER_ID) {
+    system.run(() => {
+      const prop = player.dimension.spawnEntity(PLACED_ITEM_ID, placePos);
+      prop.nameTag = item.typeId.split(":")[1].replaceAll("_", " ");
+      prop.setRotation({ x: 0, y: player.getRotation().y });
+      player.dimension.playSound("random.pop", placePos);
+      player.sendMessage("§a[Velocity]§r Placed " + prop.nameTag + " in world!");
+    });
+  }
 });
 
 world.afterEvents.itemUse.subscribe((ev) => {

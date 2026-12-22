@@ -97,6 +97,9 @@ class JavaToBedrockConverter(private val context: Context) {
             val blockTexturePaths = linkedMapOf<String, String>()
             val entityTexturePaths = linkedMapOf<String, String>()
             val availableGeos = linkedMapOf<String, String>()
+            val geoPriorities = mutableMapOf<String, Int>()
+            val modelTextureHints = linkedMapOf<String, String>()
+            val textureDimensions = mutableMapOf<String, Pair<Int, Int>>()
             val soundDefs = JSONObject()
             val soundIds = mutableListOf<String>()
             val langEntries = linkedMapOf<String, String>()
@@ -111,6 +114,31 @@ class JavaToBedrockConverter(private val context: Context) {
             var javaClasses = 0
             var mixinRefs = 0
             val detectedFeatures = mutableSetOf<String>()
+
+            // Helper to insert geometry only if higher priority than existing (prevents item stubs overwriting entity rigs)
+            fun registerGeo(modelName: String, geoId: String, geoJson: String, priority: Int, texHint: String?) {
+                val prev = geoPriorities[modelName] ?: -1
+                if (priority >= prev) {
+                    rpFiles["models/entity/${safeModId}_$modelName.geo.json"] = geoJson.toByteArray()
+                    availableGeos[modelName] = geoId
+                    geoPriorities[modelName] = priority
+                    if (!texHint.isNullOrBlank()) {
+                        modelTextureHints[modelName] = texHint
+                    }
+                    if (prev < 0) modelsCount++
+                }
+            }
+
+            // Pre-pass: record PNG textures & dimensions first so Java model UV scaling uses real texture sizes
+            for ((path, bytes) in entries) {
+                if (path.matches(Regex("^assets/[^/]+/textures/.+\\.png$", RegexOption.IGNORE_CASE))) {
+                    val rawBase = path.substringAfterLast('/').substringBeforeLast('.')
+                    val baseName = BedrockInteractiveGenerator.sanitizeId(rawBase)
+                    BedrockModelConverter.readPngDimensions(bytes)?.let { dims ->
+                        textureDimensions[baseName] = dims
+                    }
+                }
+            }
 
             onStatus("Translating textures, 3D models & recipes...")
             for ((path, bytes) in entries) {
@@ -144,11 +172,39 @@ class JavaToBedrockConverter(private val context: Context) {
                         val modelName = BedrockInteractiveGenerator.sanitizeId(
                             path.substringAfterLast('/').removeSuffix(".geo.json")
                         )
-                        val geoId = extractGeoIdentifier(raw) ?: "geometry.$safeModId.$modelName"
-                        val normalized = normalizeBedrockGeoJson(raw, geoId)
-                        rpFiles["models/entity/${safeModId}_$modelName.geo.json"] = normalized.toByteArray()
-                        availableGeos[modelName] = geoId
-                        modelsCount++
+                        val fallbackId = "geometry.$safeModId.$modelName"
+                        val normalized = BedrockModelConverter.normalizeBedrockGeoJson(raw, fallbackId)
+                        if (normalized != null) {
+                            registerGeo(modelName, normalized.geoIdentifier, normalized.geoJson, priority = 100, texHint = null)
+                        }
+                    }
+
+                    // Blockbench Studio project files (.bbmodel) with embedded PNG textures & bone hierarchies
+                    path.endsWith(".bbmodel", ignoreCase = true) -> {
+                        val modelName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
+                        val bb = BedrockModelConverter.convertBlockbenchModel(safeModId, modelName, bytes.decodeToString())
+                        if (bb != null) {
+                            bb.embeddedTextures.forEach { (texName, texBytes) ->
+                                val outPath = "textures/entity/${safeModId}_$texName.png"
+                                rpFiles[outPath] = texBytes
+                                entityTexturePaths[texName] = outPath.removeSuffix(".png")
+                                texturesCount++
+                            }
+                            registerGeo(modelName, bb.geoIdentifier, bb.geoJson, priority = 95, texHint = bb.textureHint)
+                        }
+                    }
+
+                    // Wavefront 3D mesh files (.obj) used by Immersive Vehicles / MTS / Forge vehicle mods
+                    path.endsWith(".obj", ignoreCase = true) -> {
+                        val modelName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').substringBeforeLast('.')
+                        )
+                        val objGeo = BedrockModelConverter.convertObjToBedrockGeo(safeModId, modelName, bytes.decodeToString())
+                        if (objGeo != null) {
+                            registerGeo(modelName, objGeo.geoIdentifier, objGeo.geoJson, priority = 85, texHint = null)
+                        }
                     }
 
                     // Textures
@@ -177,7 +233,9 @@ class JavaToBedrockConverter(private val context: Context) {
                                 blockTexturePaths[baseName] = noExt
                                 out
                             }
-                            rel.startsWith("entity/") || rel.startsWith("entities/") || rel.startsWith("vehicle") || rel.startsWith("models/") -> {
+                            rel.startsWith("entity/") || rel.startsWith("entities/") ||
+                                rel.startsWith("vehicle") || rel.startsWith("car") ||
+                                rel.startsWith("models/") || rel.startsWith("mob") -> {
                                 val out = "textures/entity/${safeModId}_$baseName.png"
                                 entityTexturePaths[baseName] = "textures/entity/${safeModId}_$baseName"
                                 out
@@ -188,21 +246,28 @@ class JavaToBedrockConverter(private val context: Context) {
                         texturesCount++
                     }
 
-                    // 3D JSON Models (Block / Item / Entity)
-                    path.matches(Regex("^assets/[^/]+/models/(block|item|entity)/.+\\.json$", RegexOption.IGNORE_CASE)) &&
+                    // 3D JSON Models (Entity > Block > Item; flat 2D item/generated stubs skipped!)
+                    path.matches(Regex("^assets/[^/]+/models/(block|item|entity|vehicle|vehicles)/.+\\.json$", RegexOption.IGNORE_CASE)) &&
                         !path.endsWith(".geo.json", ignoreCase = true) -> {
                         val rawName = path.substringAfterLast('/').substringBeforeLast('.')
                         val modelName = BedrockInteractiveGenerator.sanitizeId(rawName)
-                        val geoId = "geometry.$safeModId.$modelName"
-                        val geoJson = convertJavaModelToBedrockGeo(
+                        val isEntityModel = path.contains("/entity/", true) || path.contains("/vehicle", true)
+                        val isItemModel = path.contains("/item/", true)
+                        val priority = when {
+                            isEntityModel -> 75
+                            !isItemModel -> 55
+                            else -> 20
+                        }
+                        val texSize = textureDimensions[modelName]
+                        val converted = BedrockModelConverter.convertJavaModelToBedrockGeo(
                             modId = safeModId,
                             modelName = modelName,
-                            rawJson = bytes.decodeToString()
+                            rawJson = bytes.decodeToString(),
+                            isItemModel = isItemModel,
+                            fallbackTexSize = texSize
                         )
-                        if (geoJson != null) {
-                            rpFiles["models/entity/${safeModId}_$modelName.geo.json"] = geoJson.toByteArray()
-                            availableGeos.putIfAbsent(modelName, geoId)
-                            modelsCount++
+                        if (converted != null) {
+                            registerGeo(modelName, converted.geoIdentifier, converted.geoJson, priority, converted.textureHint)
                         }
                     }
 
@@ -279,11 +344,23 @@ class JavaToBedrockConverter(private val context: Context) {
                         bpFiles["loot_tables/${safeModId}_$ltName.json"] = bytes
                         lootTablesCount++
                     }
+                    // Bundled GeckoLib / Blockbench entity animation files
+                    path.matches(Regex("^assets/[^/]+/animations?/.+\\.animation\\.json$", RegexOption.IGNORE_CASE)) -> {
+                        val animName = BedrockInteractiveGenerator.sanitizeId(
+                            path.substringAfterLast('/').removeSuffix(".animation.json")
+                        )
+                        BedrockEntityAiTranslator.normalizeExternalAnimationJson(bytes.decodeToString())?.let { (normJson, _) ->
+                            rpFiles["animations/${safeModId}_$animName.animation.json"] = normJson.toByteArray()
+                        }
+                    }
                 }
             }
 
+            // Scan Java bytecode for AI goals & entity attributes before building Bedrock component groups/events
+            onStatus("Translating entity AI goals, events & animations...")
+            val aiHintsByEntity = BedrockEntityAiTranslator.scanJavaAiHints(entries)
+
             // Generate interactive Bedrock entities, driveable vehicles, display blocks, animations, and Script API
-            onStatus("Building interactive entities & Script API...")
             val interactive = BedrockInteractiveGenerator.generate(
                 modId = safeModId,
                 modName = meta.name,
@@ -293,20 +370,32 @@ class JavaToBedrockConverter(private val context: Context) {
                 entityTextures = entityTexturePaths,
                 soundIds = soundIds,
                 entryPaths = entries.keys,
-                existingLang = langEntries
+                existingLang = langEntries,
+                modelTextureHints = modelTextureHints,
+                aiHintsByEntity = aiHintsByEntity
             )
             bpFiles.putAll(interactive.bpFiles)
             rpFiles.putAll(interactive.rpFiles)
             langEntries.putAll(interactive.langEntries)
 
-            // Generate smart Bedrock item definitions (food, armor, weapons, guns, wands, throwables, backpacks, tools)
+            // Generate smart Bedrock item definitions (skip IDs that already exist as blocks so Bedrock never rejects duplicate block/item identifiers!)
             itemTextureMap.keys().forEach { fullId ->
                 val shortId = fullId.substringAfter(':')
                 val itemPath = "items/$shortId.json"
-                if (!bpFiles.containsKey(itemPath)) {
+                val blockPath = "blocks/$shortId.json"
+                if (bpFiles.containsKey(blockPath)) {
+                    // Ensure item-only block textures (e.g., ATM, vending machine, chair) are registered in terrain_texture.json!
+                    if (!blockTextureMap.has(fullId)) {
+                        itemTexturePaths[shortId]?.let { noExt ->
+                            blockTextureMap.put(fullId, JSONObject().put("textures", noExt))
+                        }
+                    }
+                } else if (!bpFiles.containsKey(itemPath)) {
                     bpFiles[itemPath] = BedrockContentFactory.buildSmartItemJson(fullId).toByteArray()
+                    generatedItems.add(fullId)
+                } else {
+                    generatedItems.add(fullId)
                 }
-                generatedItems.add(fullId)
             }
 
             // Build RP texture atlases and lang

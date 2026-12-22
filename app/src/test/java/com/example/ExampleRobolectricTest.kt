@@ -73,7 +73,7 @@ class ExampleRobolectricTest {
         assertEquals(1, pack.translatedTexturesCount)
         assertEquals(1, pack.translatedModelsCount)
         assertEquals(1, pack.translatedRecipesCount)
-        assertEquals(1, pack.translatedLangCount)
+        assertEquals(2, pack.translatedLangCount)
         assertNotNull(pack.resourcePackPath)
         assertNotNull(pack.behaviorPackPath)
 
@@ -264,6 +264,219 @@ class ExampleRobolectricTest {
         assertTrue(mainJs.contains("megamod:flash_grenade"))
         assertTrue(mainJs.contains("megamod:explorer_backpack"))
         assertTrue(mainJs.contains("openBackpackMenu"))
+    }
+
+    @Test
+    fun `car mod skips 2d item cube stub and generates articulated car with doors, wheels, painted texture, and item placement`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val carJar = File(context.cacheDir, "sample_articulated_car.jar")
+
+        val fakeBbModel = """
+            {
+              "resolution": {"width": 64, "height": 64},
+              "elements": [
+                {"uuid": "e1", "from": [-12, 6, -9], "to": [-10, 14, 9], "origin": [-12, 6, -9], "faces": {"north": {"uv": [0,0,4,8]}}}
+              ],
+              "outliner": [
+                {"name": "door_left", "origin": [-12, 6, -9], "children": ["e1"]}
+              ]
+            }
+        """.trimIndent()
+
+        ZipOutputStream(FileOutputStream(carJar)).use { zos ->
+            fun putText(path: String, content: String) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(content.toByteArray())
+                zos.closeEntry()
+            }
+            putText(
+                "fabric.mod.json",
+                """{"id":"streetcars","name":"Street Cars","version":"1.0.0","description":"Realistic cars"}"""
+            )
+            // Flat 2D item stub that previously caused a giant cube bug!
+            putText(
+                "assets/streetcars/models/item/rally_car.json",
+                """{"parent":"item/generated","textures":{"layer0":"streetcars:item/rally_car"}}"""
+            )
+            putText("assets/streetcars/textures/item/rally_car.png", "PNGDATA")
+            // Also include a Blockbench studio .bbmodel file
+            putText("assets/streetcars/models/entity/drift_coupe.bbmodel", fakeBbModel)
+        }
+
+        val result = JavaToBedrockConverter(context).convertFile(
+            inputFile = carJar,
+            overrideName = null,
+            sourceType = "Local Import",
+            iconUrl = null
+        )
+        assertTrue(result.isSuccess)
+        val pack = result.getOrThrow()
+        val rpMap = readZipEntries(File(pack.resourcePackPath!!))
+        val bpMap = readZipEntries(File(pack.behaviorPackPath!!))
+
+        // Must NOT have generated a cube stub from item/generated rally_car.json!
+        assertTrue(!rpMap.containsKey("models/entity/streetcars_rally_car.geo.json"))
+
+        // Must emit articulated multi-part car chassis with doors and spinning wheels
+        val chassisGeo = rpMap["models/entity/streetcars_vehicle_chassis.geo.json"]!!
+        assertTrue(chassisGeo.contains("\"door_left\""))
+        assertTrue(chassisGeo.contains("\"door_right\""))
+        assertTrue(chassisGeo.contains("\"wheel_fl\""))
+        assertTrue(chassisGeo.contains("\"visible_bounds_width\""))
+
+        // Must convert Blockbench .bbmodel preserving door bone
+        val bbGeo = rpMap["models/entity/streetcars_drift_coupe.geo.json"]!!
+        assertTrue(bbGeo.contains("\"door_left\""))
+        assertTrue(bbGeo.contains("\"visible_bounds_width\""))
+
+        // Must emit real door open/close animations & synced entity property
+        val carBp = bpMap["entities/rally_car.json"]!!
+        assertTrue(carBp.contains("velocity:doors_open"))
+        val anims = rpMap["animations/streetcars.interactive.animation.json"]!!
+        assertTrue(anims.contains("doors_open"))
+        assertTrue(anims.contains("wheel_fl"))
+        val animCtrl = rpMap["animation_controllers/streetcars.vehicle.animation_controllers.json"]!!
+        assertTrue(animCtrl.contains("controller.animation.streetcars.doors"))
+
+        // Must emit painted 64x64 texture PNG + universal placed_item prop entity
+        assertTrue(rpMap.keys.any { it.endsWith("_paint.png") })
+        assertTrue(bpMap.containsKey("entities/placed_item.json"))
+        val mainJs = bpMap["scripts/main.js"]!!
+        assertTrue(mainJs.contains("itemUseOn"))
+        assertTrue(mainJs.contains("Open Doors"))
+        assertTrue(mainJs.contains("Pick Up Car"))
+        assertTrue(mainJs.contains("PLACED_ITEM_ID"))
+    }
+
+    @Test
+    fun `atm and item-only machine blocks avoid duplicate item IDs, register terrain textures, and support normal-tap placement`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val atmJar = File(context.cacheDir, "sample_citymod.jar")
+
+        ZipOutputStream(FileOutputStream(atmJar)).use { zos ->
+            fun putText(path: String, content: String) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(content.toByteArray())
+                zos.closeEntry()
+            }
+            putText(
+                "fabric.mod.json",
+                """{"id":"citymod","name":"City Mod","version":"1.0.0","description":"ATMs and machines"}"""
+            )
+            // ATM has BOTH block & item textures (previously caused duplicate ID conflict in Bedrock!)
+            putText("assets/citymod/textures/block/atm.png", "PNGDATA")
+            putText("assets/citymod/textures/item/atm.png", "PNGDATA")
+            // Vending machine ONLY has an item texture (previously skipped completely!)
+            putText("assets/citymod/textures/item/vending_machine.png", "PNGDATA")
+        }
+
+        val result = JavaToBedrockConverter(context).convertFile(
+            inputFile = atmJar,
+            overrideName = null,
+            sourceType = "Local Import",
+            iconUrl = null
+        )
+        assertTrue(result.isSuccess)
+        val pack = result.getOrThrow()
+        val rpMap = readZipEntries(File(pack.resourcePackPath!!))
+        val bpMap = readZipEntries(File(pack.behaviorPackPath!!))
+
+        // Both must be real placeable blocks with ZERO duplicate items/*.json conflict
+        assertTrue(bpMap.containsKey("blocks/atm.json"))
+        assertTrue(!bpMap.containsKey("items/atm.json"))
+        assertTrue(bpMap.containsKey("blocks/vending_machine.json"))
+        assertTrue(!bpMap.containsKey("items/vending_machine.json"))
+
+        // Both textures must exist inside terrain_texture.json so neither shows checkerboards
+        val terrainTex = rpMap["textures/terrain_texture.json"]!!
+        assertTrue(terrainTex.contains("citymod:atm"))
+        assertTrue(terrainTex.contains("citymod:vending_machine"))
+
+        // Script API must list both in PLACEABLE_BLOCKS and provide openAtmMenu
+        val mainJs = bpMap["scripts/main.js"]!!
+        assertTrue(mainJs.contains("citymod:atm"))
+        assertTrue(mainJs.contains("citymod:vending_machine"))
+        assertTrue(mainJs.contains("openAtmMenu"))
+        assertTrue(mainJs.contains("if (PLACEABLE_BLOCKS.has(item.typeId))"))
+    }
+
+    @Test
+    fun `java entity ai goals, attributes, and animations translate into bedrock component groups, events, and animation controllers`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val aiJar = File(context.cacheDir, "sample_ai_mobs.jar")
+
+        ZipOutputStream(FileOutputStream(aiJar)).use { zos ->
+            fun putText(path: String, content: String) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(content.toByteArray())
+                zos.closeEntry()
+            }
+            putText(
+                "fabric.mod.json",
+                """{"id":"mythicmobs","name":"Mythic Mobs","version":"1.0.0","description":"AI creatures"}"""
+            )
+            // Simulated Java entity .class bytecode strings with real AI goal & attribute references
+            putText(
+                "com/mythicmobs/entity/ShadowDragonEntity.class",
+                "RangedBowAttackGoal LeapAtTargetGoal FLYING_SPEED MeleeAttackGoal"
+            )
+            putText(
+                "com/mythicmobs/entity/PetFoxEntity.class",
+                "TamableAnimal TemptGoal FollowOwnerGoal SitWhenOrderedToGoal BreedGoal"
+            )
+            putText("assets/mythicmobs/textures/entity/shadow_dragon.png", "PNGDATA")
+            putText("assets/mythicmobs/textures/entity/pet_fox.png", "PNGDATA")
+            // Bundled GeckoLib animation JSON
+            putText(
+                "assets/mythicmobs/animations/shadow_dragon.animation.json",
+                """{"format_version":"1.8.0","animations":{"animation.shadow_dragon.roar":{"loop":false}}}"""
+            )
+        }
+
+        val result = JavaToBedrockConverter(context).convertFile(
+            inputFile = aiJar,
+            overrideName = null,
+            sourceType = "Local Import",
+            iconUrl = null
+        )
+        assertTrue(result.isSuccess)
+        val pack = result.getOrThrow()
+        val bpMap = readZipEntries(File(pack.behaviorPackPath!!))
+        val rpMap = readZipEntries(File(pack.resourcePackPath!!))
+
+        // Hostile flying ranged boss entity with component_groups, events, properties
+        val dragonBp = bpMap["entities/shadow_dragon.json"]!!
+        assertTrue(dragonBp.contains("\"component_groups\""))
+        assertTrue(dragonBp.contains("velocity:movement_flying"))
+        assertTrue(dragonBp.contains("velocity:combat_active"))
+        assertTrue(dragonBp.contains("minecraft:behavior.ranged_attack"))
+        assertTrue(dragonBp.contains("velocity:enter_combat"))
+        assertTrue(dragonBp.contains("velocity:start_flight"))
+        assertTrue(dragonBp.contains("velocity:state"))
+        assertTrue(dragonBp.contains("velocity:is_angry"))
+
+        // Friendly tameable breedable pet entity with wild/tamed/sitting/breedable groups & events
+        val foxBp = bpMap["entities/pet_fox.json"]!!
+        assertTrue(foxBp.contains("velocity:wild"))
+        assertTrue(foxBp.contains("velocity:tamed"))
+        assertTrue(foxBp.contains("velocity:sitting"))
+        assertTrue(foxBp.contains("velocity:breedable"))
+        assertTrue(foxBp.contains("velocity:tame_mob"))
+        assertTrue(foxBp.contains("velocity:sit_down"))
+
+        // Client entity + articulated bones + animation controller + bundled animation passthrough
+        val dragonClient = rpMap["entity/shadow_dragon.entity.json"]!!
+        assertTrue(dragonClient.contains("controller.animation.mythicmobs.entity_states"))
+        val entityAnims = rpMap["animations/mythicmobs.entity.animation.json"]!!
+        assertTrue(entityAnims.contains("entity_walk"))
+        assertTrue(entityAnims.contains("entity_attack"))
+        assertTrue(entityAnims.contains("entity_fly"))
+        val entityCtrl = rpMap["animation_controllers/mythicmobs.entity.animation_controllers.json"]!!
+        assertTrue(entityCtrl.contains("query.property('velocity:state')"))
+        val mobGeo = rpMap["models/entity/mythicmobs_mob_body.geo.json"]!!
+        assertTrue(mobGeo.contains("\"leftArm\""))
+        assertTrue(mobGeo.contains("\"rightLeg\""))
+        assertTrue(rpMap.containsKey("animations/mythicmobs_shadow_dragon.animation.json"))
     }
 
     private fun readZipEntryNames(file: File): Set<String> = readZipEntries(file).keys
